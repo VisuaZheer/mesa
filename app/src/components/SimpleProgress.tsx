@@ -4,7 +4,7 @@ import type { Progress } from "../api";
 import { formatEta } from "../eta";
 import { useIndexControls } from "../useIndexControls";
 import { IconButton } from "./IconButton";
-import { Bar, Label, LOOKING_DEEPER, figures, whereIsIndexing } from "./IndexProgress";
+import { Bar, Label, LOOKING_DEEPER, WAITING, figures, whereIsIndexing } from "./IndexProgress";
 import { SpeedButton } from "./SpeedButton";
 import styles from "./SimpleProgress.module.css";
 
@@ -18,7 +18,7 @@ interface Props {
 
 export function SimpleProgress({ progress, secondsLeft, onScreen, onRefresh, onError }: Props) {
   const { togglePause, toggleTurbo } = useIndexControls(progress, onRefresh, onError);
-  const left = progress.paused ? "Paused" : formatEta(secondsLeft, true);
+  const left = progress.waiting ? WAITING : progress.paused ? "Paused" : formatEta(secondsLeft, true);
   const where = whereIsIndexing(progress);
   const kind = progress.paused ? "paused" : left ? "left" : "none";
   const [shown, setShown] = useState(kind);
@@ -37,7 +37,7 @@ export function SimpleProgress({ progress, secondsLeft, onScreen, onRefresh, onE
         </div>
         <span className={styles.buttons}>
           <SpeedButton progress={progress} secondsLeft={secondsLeft} onScreen={onScreen} onToggle={toggleTurbo} />
-          <IconButton label={progress.paused ? "Resume indexing" : "Pause indexing"} onClick={togglePause}>
+          <IconButton label={progress.waiting ? "Index now" : progress.paused ? "Resume indexing" : "Pause indexing"} onClick={togglePause}>
             {progress.paused ? <Play size={18} aria-hidden /> : <Pause size={18} aria-hidden />}
           </IconButton>
         </span>

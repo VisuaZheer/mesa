@@ -408,6 +408,25 @@ impl Store {
         Ok(paused.is_some())
     }
 
+    /// Whether indexing was stopped with the pause button. Unlike `paused`, only the user ends it.
+    pub fn is_stopped(&self) -> Result<bool> {
+        let stopped: Option<String> = self
+            .conn
+            .query_row("SELECT value FROM meta WHERE key = 'stopped'", [], |r| r.get(0))
+            .optional()?;
+        Ok(stopped.is_some())
+    }
+
+    pub fn set_stopped(&self, stopped: bool) -> Result<()> {
+        if stopped {
+            self.conn
+                .execute("INSERT OR REPLACE INTO meta (key, value) VALUES ('stopped', '1')", [])?;
+        } else {
+            self.conn.execute("DELETE FROM meta WHERE key = 'stopped'", [])?;
+        }
+        Ok(())
+    }
+
     pub fn set_paused(&self, paused: bool) -> Result<()> {
         if paused {
             self.conn

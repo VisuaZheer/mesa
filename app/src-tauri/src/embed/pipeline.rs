@@ -26,7 +26,16 @@ pub trait Backend: Send + Sync + 'static {
 
     fn embed_batch(&self, batch: &[&Prepared]) -> Result<Vec<Result<Vec<f32>, String>>, Error>;
 
+    fn embed_query(&self, query: &Prepared) -> Result<Vec<Result<Vec<f32>, String>>, Error> {
+        self.embed_batch(&[query])
+    }
+
+    /// Somebody is about to search, so what a search needs is loaded already.
+    fn expect_a_search(&self) {}
+
     fn stop(&self) {}
+
+    fn put_away_unused(&self, _indexing: bool) {}
 
     fn set_device(&self, _device: Device) -> Result<(), Error> {
         Ok(())
@@ -63,6 +72,7 @@ const BATCH_TIME: Duration = Duration::from_secs(1);
 const QUERY_BYTES: usize = 1500;
 const UNIT_TIME_WEIGHT: f64 = 0.3;
 const PARK_FALLBACK: Duration = Duration::from_millis(200);
+const READING_KEPT: Duration = Duration::from_secs(10);
 
 #[derive(Default)]
 struct Parking {
@@ -105,8 +115,25 @@ pub struct Pipeline<B: Backend> {
     searching: AtomicUsize,
     unit_time: Mutex<Option<f64>>,
     ocr: Option<Arc<ocr::Lazy>>,
-    ocr_preparing: Arc<AtomicUsize>,
     chunks: Mutex<ChunkCache>,
+    working: AtomicUsize,
+    worked: Mutex<Instant>,
+}
+
+struct Working<'a, B: Backend>(&'a Pipeline<B>);
+
+impl<'a, B: Backend> Working<'a, B> {
+    fn on(pipeline: &'a Pipeline<B>) -> Self {
+        pipeline.working.fetch_add(1, Ordering::SeqCst);
+        Self(pipeline)
+    }
+}
+
+impl<B: Backend> Drop for Working<'_, B> {
+    fn drop(&mut self) {
+        *lock(&self.0.worked) = Instant::now();
+        self.0.working.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 #[derive(Default)]
@@ -175,8 +202,19 @@ impl<B: Backend> Pipeline<B> {
             searching: AtomicUsize::new(0),
             unit_time: Mutex::new(None),
             ocr: None,
-            ocr_preparing: Arc::new(AtomicUsize::new(0)),
             chunks: Mutex::default(),
+            working: AtomicUsize::new(0),
+            worked: Mutex::new(Instant::now()),
+        }
+    }
+
+    /// What reads the text in pictures is loaded when the first picture comes.
+    fn ready_to_read(&self, ocr: &ocr::Lazy) {
+        if !ocr.ready() && ocr.present() {
+            if ocr.gpu() && self.backend.gpu().is_none() {
+                ocr.set_gpu(false);
+            }
+            ocr.prepare();
         }
     }
 
@@ -253,15 +291,6 @@ fn clipped(text: &str, most: usize) -> &str {
         end -= 1;
     }
     &text[..end]
-}
-
-fn prepare_ocr(ocr: &ocr::Lazy, preparing: &AtomicUsize) {
-    if ocr.ready() {
-        return;
-    }
-    preparing.fetch_add(1, Ordering::SeqCst);
-    ocr.prepare();
-    preparing.fetch_sub(1, Ordering::SeqCst);
 }
 
 enum Event {
@@ -419,6 +448,7 @@ impl<B: Backend> Pipeline<B> {
         most_batch: usize,
         each: &mut dyn FnMut(&[Record]),
     ) -> Result<(Vec<Record>, usize), Error> {
+        let _working = Working::on(self);
         let _first = self.search_first();
         let batch_size = self.backend.max_batch().max(1).min(most_batch.max(1));
         let (send, receive) = std::sync::mpsc::sync_channel::<Unit>(batch_size * 2);
@@ -471,6 +501,7 @@ impl<B: Backend> Pipeline<B> {
 impl<B: Backend> Embedder for Pipeline<B> {
     fn read_text(&self, path: &Path) -> Option<String> {
         let ocr = self.ocr.as_ref()?;
+        let _working = Working::on(self);
         let item = Item {
             path: path.to_path_buf(),
             words_only: true,
@@ -478,6 +509,7 @@ impl<B: Backend> Embedder for Pipeline<B> {
         };
         let mut text = None;
         let mut read = |_: u64, rgb: Vec<u8>, width: u32, height: u32| {
+            self.ready_to_read(ocr);
             text = ocr.text(ocr::Picture {
                 rgb: &rgb,
                 width: width as usize,
@@ -499,6 +531,7 @@ impl<B: Backend> Embedder for Pipeline<B> {
         if items.is_empty() || stop() {
             return Ok(());
         }
+        let _working = Working::on(self);
         if items.iter().any(|item| !item.words_only && prepare::is_supported(item)) {
             self.backend.start()?;
         }
@@ -663,6 +696,7 @@ impl<B: Backend> Embedder for Pipeline<B> {
                         let Ok((item, locator, rgb, width, height)) = text_out.recv() else {
                             break;
                         };
+                        self.ready_to_read(ocr);
                         let words = ocr.text(ocr::Picture {
                             rgb: &rgb,
                             width: width as usize,
@@ -821,7 +855,7 @@ impl<B: Backend> Embedder for Pipeline<B> {
         let prompt = Prepared::Text(documents::query_prompt(clipped(text.trim(), QUERY_BYTES)));
         let output = self
             .backend
-            .embed_batch(&[&prompt])?
+            .embed_query(&prompt)?
             .pop()
             .ok_or_else(|| Error("the model gave no answer for the query".into()))?
             .map_err(Error)?;
@@ -830,31 +864,40 @@ impl<B: Backend> Embedder for Pipeline<B> {
 
     fn warm_up(&self) {
         let backend = self.backend.clone();
-        let (ocr, preparing) = (self.ocr.clone(), self.ocr_preparing.clone());
         let _ = thread::Builder::new().name("embedder-warm-up".into()).spawn(move || {
             if let Err(e) = backend.start() {
                 eprintln!("Mesa: couldn't start the embedding model: {e}");
             }
-            if let Some(ocr) = ocr {
-                if backend.gpu().is_none() {
-                    ocr.set_gpu(false);
-                }
-                prepare_ocr(&ocr, &preparing);
-            }
         });
+    }
+
+    fn expect_a_search(&self) {
+        let backend = self.backend.clone();
+        let _ = thread::Builder::new()
+            .name("expect-a-search".into())
+            .spawn(move || backend.expect_a_search());
     }
 
     fn release(&self) {
         self.backend.stop();
     }
 
+    fn put_away_unused(&self) {
+        let working = self.working.load(Ordering::SeqCst) > 0;
+        self.backend.put_away_unused(working);
+        if !working
+            && lock(&self.worked).elapsed() > READING_KEPT
+            && let Some(ocr) = &self.ocr
+        {
+            ocr.put_away();
+        }
+    }
+
     fn set_device(&self, device: Device) -> Result<(), Error> {
         *lock(&self.unit_time) = None;
         self.backend.set_device(device)?;
-        if let Some(ocr) = &self.ocr
-            && ocr.set_gpu(device == Device::Auto && self.backend.gpu().is_some())
-        {
-            prepare_ocr(ocr, &self.ocr_preparing);
+        if let Some(ocr) = &self.ocr {
+            ocr.set_gpu(device == Device::Auto && self.backend.gpu().is_some());
         }
         Ok(())
     }
@@ -873,10 +916,7 @@ impl<B: Backend> Embedder for Pipeline<B> {
     }
 
     fn model_status(&self) -> ModelStatus {
-        match self.backend.model_status() {
-            ModelStatus::Ready if self.ocr_preparing.load(Ordering::SeqCst) > 0 => ModelStatus::Preparing,
-            status => status,
-        }
+        self.backend.model_status()
     }
 
     fn reads_text(&self) -> bool {

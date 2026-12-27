@@ -170,6 +170,7 @@ pub enum ModelStatus {
     Verifying,
     Finalizing,
     Starting,
+    #[allow(dead_code)]
     Preparing,
     Ready,
     Failed { reason: String, setup: bool },
@@ -190,12 +191,6 @@ impl ModelState {
         *lock(&self.0) = status;
     }
 
-    pub fn finish_preparing(&self) {
-        let mut status = lock(&self.0);
-        if *status == ModelStatus::Preparing {
-            *status = ModelStatus::Ready;
-        }
-    }
 }
 
 #[derive(Debug, PartialEq, Eq)]

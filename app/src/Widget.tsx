@@ -27,14 +27,21 @@ export default function Widget() {
     cancelAnimationFrame(frame.current);
     setThere(false);
   });
-  useTauriEvent(WIDGET_SHOWN, () => {
+  const appear = useCallback(() => {
     followTheme(themeOf(themeChoice()));
     cancelAnimationFrame(frame.current);
     frame.current = requestAnimationFrame(() => {
       setShown((now) => now + 1);
       setThere(true);
     });
-  });
+  }, []);
+  useTauriEvent(WIDGET_SHOWN, appear);
+  useEffect(() => {
+    api
+      .widgetIsShown()
+      .then((shown) => shown && appear())
+      .catch(() => {});
+  }, [appear]);
   useEffect(() => () => cancelAnimationFrame(frame.current), []);
   useTauriEvent<Theme>(THEME_EVENT, followTheme);
 

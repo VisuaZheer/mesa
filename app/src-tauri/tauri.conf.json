@@ -14,6 +14,7 @@
     "windows": [
       {
         "title": "Mesa",
+        "create": false,
         "width": 1080,
         "height": 635,
         "minWidth": 640,
@@ -27,6 +28,7 @@
       {
         "label": "widget",
         "title": "Mesa Search",
+        "create": false,
         "width": 992,
         "height": 600,
         "resizable": false,

@@ -81,7 +81,7 @@ function Row({
       <Count progress={progress} eta={formatEta(secondsLeft)} />
       <span className={styles.buttons}>
         <SpeedButton progress={progress} secondsLeft={secondsLeft} onScreen={onScreen} onToggle={toggleTurbo} />
-        <IconButton label={progress.paused ? "Resume indexing" : "Pause indexing"} onClick={togglePause}>
+        <IconButton label={progress.waiting ? "Index now" : progress.paused ? "Resume indexing" : "Pause indexing"} onClick={togglePause}>
           {progress.paused ? <Play size={18} aria-hidden /> : <Pause size={18} aria-hidden />}
         </IconButton>
       </span>
@@ -94,6 +94,8 @@ export function whereIsIndexing({ counting, folders }: Progress): string | null 
 }
 
 const quoted = (name: string) => `\u201c${name}\u201d`;
+
+export const WAITING = "Waits until the PC is free";
 
 export const LOOKING_DEEPER = "Looking deeper into files to make searching more accurate";
 
@@ -113,7 +115,7 @@ export function Label({ progress }: { progress: Progress }) {
 
 function Count({ progress, eta }: { progress: Progress; eta: string | null }) {
   const text = figures(progress);
-  const tag = progress.paused ? "Paused" : eta;
+  const tag = progress.waiting ? WAITING : progress.paused ? "Paused" : eta;
   const [shown, setShown] = useState(tag);
   if (tag && tag !== shown) setShown(tag);
   return (

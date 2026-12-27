@@ -148,6 +148,7 @@ export interface Progress {
   refining: boolean;
   folders: string[];
   turbo: boolean;
+  waiting: boolean;
 }
 
 export function sameProgress(a: Progress | null, b: Progress | null): boolean {
@@ -163,7 +164,8 @@ export function sameProgress(a: Progress | null, b: Progress | null): boolean {
     a.updating === b.updating &&
     a.refining === b.refining &&
     a.folders.join("/") === b.folders.join("/") &&
-    a.turbo === b.turbo
+    a.turbo === b.turbo &&
+    a.waiting === b.waiting
   );
 }
 
@@ -394,6 +396,7 @@ export const api = {
   setAlwaysFullSpeed: (enabled: boolean) => invoke<void>("set_always_full_speed", { enabled }),
   setStartAtSignIn: (enabled: boolean) => invoke<void>("set_start_at_sign_in", { enabled }),
   pagePainted: (background: [number, number, number] | null) => invoke<void>("page_painted", { background }),
+  widgetIsShown: () => invoke<boolean>("widget_is_shown"),
   revealMain: () => invoke<void>("reveal_main"),
   hideWidget: () => invoke<void>("hide_widget"),
   setPicking: (picking: boolean) => invoke<void>("set_picking", { picking }),

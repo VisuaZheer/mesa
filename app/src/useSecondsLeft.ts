@@ -14,6 +14,7 @@ const NOTHING: Progress = {
   refining: false,
   folders: [],
   turbo: false,
+  waiting: false,
 };
 
 export function useSecondsLeft(progress: Progress | null): number | null {

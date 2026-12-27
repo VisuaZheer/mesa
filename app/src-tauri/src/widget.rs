@@ -247,6 +247,7 @@ pub fn show(app: &AppHandle) {
         index.look_soon();
     }
     let Some(window) = app.get_webview_window(LABEL) else {
+        crate::main_window::make(app, LABEL, show);
         return;
     };
     #[cfg(target_os = "macos")]
@@ -288,6 +289,13 @@ pub fn hide(app: &AppHandle) {
         let _ = window.hide();
     }
     let _ = app.emit_to(LABEL, HIDDEN_EVENT, ());
+    let hidden = WATCH.load(Ordering::SeqCst);
+    crate::main_window::put_away_later(app, LABEL, move || WATCH.load(Ordering::SeqCst) == hidden);
+}
+
+/// The page asks this when it has loaded: a window made to be shown is shown before its page can hear of it.
+pub fn is_shown() -> bool {
+    SHOWN.load(Ordering::SeqCst)
 }
 
 pub fn set_picking(app: &AppHandle, picking: bool) {

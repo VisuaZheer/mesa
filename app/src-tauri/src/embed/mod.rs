@@ -23,7 +23,6 @@ mod overview;
 mod picture;
 mod pipeline;
 mod prepare;
-mod prime;
 #[cfg(windows)]
 mod process_group;
 mod raw;
@@ -72,6 +71,7 @@ pub fn video_frame(path: &std::path::Path) -> Option<Vec<u8>> {
 
 pub const MODEL_NAME: &str = "google/embeddinggemma-2, Q8_0, llama.cpp, 140 image tokens, 256 dimensions; pictures, video frames, 30 s of sound, passages of text";
 pub const IMAGE_TOKENS: u32 = 140;
+const PUT_AWAY_EVERY: std::time::Duration = std::time::Duration::from_secs(3);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Device {
@@ -170,7 +170,12 @@ pub trait Embedder: Send + Sync {
         true
     }
 
+    fn expect_a_search(&self) {}
+
     fn release(&self) {}
+
+    /// Frees the memory of what hasn't been used for a while. It is loaded again when it is needed.
+    fn put_away_unused(&self) {}
 
     fn set_device(&self, _device: Device) -> Result<(), Error> {
         Ok(())
@@ -212,14 +217,24 @@ pub fn for_this_platform(data_dir: &Path, resource_dir: Option<&Path>, device: D
     }
     server.choose_device(device);
     let pipeline = Pipeline::new(server);
-    Arc::new(if reading {
+    let embedder: Arc<dyn Embedder> = Arc::new(if reading {
         pipeline.reading_text(crate::ocr::Lazy::new(
             crate::ocr::folder(data_dir),
             device == Device::Auto,
         ))
     } else {
         pipeline
-    })
+    });
+    let unused = Arc::downgrade(&embedder);
+    let _ = std::thread::Builder::new().name("put-away".into()).spawn(move || {
+        while let Some(embedder) = unused.upgrade() {
+            embedder.put_away_unused();
+            crate::reader::put_away_unused();
+            drop(embedder);
+            std::thread::sleep(PUT_AWAY_EVERY);
+        }
+    });
+    embedder
 }
 
 #[cfg(test)]

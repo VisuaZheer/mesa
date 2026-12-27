@@ -97,8 +97,8 @@ export function SimpleIndexScreen({
     }
   };
   useEffect(() => {
-    if (view === "setup" && survey === null) void count(false);
-  }, [view, survey]);
+    if (ready && view === "setup" && survey === null) void count(false);
+  }, [ready, view, survey]);
   const surveyNow = useLatest(survey);
   useEffect(() => {
     if (active && view === "setup" && isCounted(surveyNow.current)) void count(false, true);

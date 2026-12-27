@@ -48,7 +48,7 @@ pub struct Janitor {
 
 impl Janitor {
     pub fn step(&mut self, shared: &Shared, dir: &Path) -> Step {
-        if shared.is_busy() {
+        if shared.is_busy() || shared.control.holds_back() {
             return Step::Nothing;
         }
         let mut store = match shared.store.try_lock() {

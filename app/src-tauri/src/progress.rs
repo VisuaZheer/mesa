@@ -26,6 +26,8 @@ pub struct Progress {
     pub refining: bool,
     pub folders: Vec<String>,
     pub turbo: bool,
+    /// Paused until the computer is free, rather than by the user.
+    pub waiting: bool,
 }
 
 fn folders_below(root: &Path, folder: Option<&Path>) -> Vec<String> {
@@ -526,6 +528,7 @@ impl ProgressState {
             refining: false,
             folders: folders_below(&current.root, current.current.as_deref()),
             turbo: false,
+            waiting: false,
         })
     }
 }

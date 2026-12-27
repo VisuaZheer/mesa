@@ -154,7 +154,24 @@ pub struct Control {
     changed: Condvar,
 }
 
+/// What starts indexing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Starts {
+    /// Anything new, at once.
+    AtOnce,
+    /// The caretaker, while the computer isn't being used.
+    WhenFree { asked: Option<Now>, stopped: bool },
+}
+
+/// What the user asked to have indexed now instead.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Now {
+    What,
+    Everything,
+}
+
 struct ControlState {
+    starts: Starts,
     paused: bool,
     epoch: u64,
     turbo: bool,
@@ -166,6 +183,7 @@ impl Control {
     pub fn with_turbo(paused: bool, turbo: bool) -> Self {
         Self {
             state: Mutex::new(ControlState {
+                starts: Starts::AtOnce,
                 paused,
                 epoch: 0,
                 turbo,
@@ -185,6 +203,86 @@ impl Control {
         state.paused = paused;
         state.epoch += 1;
         self.changed.notify_all();
+    }
+
+    pub fn starts(&self) -> Starts {
+        lock(&self.state).starts
+    }
+
+    fn change(&self, starts: Starts, paused: bool) {
+        let mut state = lock(&self.state);
+        state.starts = starts;
+        if state.paused != paused {
+            state.paused = paused;
+            state.epoch += 1;
+        }
+        self.changed.notify_all();
+    }
+
+    pub fn start_when_free(&self, stopped: bool) {
+        self.change(Starts::WhenFree { asked: None, stopped }, true);
+    }
+
+    pub fn start_now(&self, now: Now) {
+        let mut state = lock(&self.state);
+        if let Starts::WhenFree { asked, .. } = &mut state.starts {
+            if *asked != Some(Now::Everything) {
+                *asked = Some(now);
+            }
+            if state.paused {
+                state.paused = false;
+                state.epoch += 1;
+            }
+            state.work += 1;
+            self.changed.notify_all();
+        }
+    }
+
+    /// What was asked for is done, unless more has come since `seen`: from now on it waits again.
+    pub fn finished(&self, everything: bool, seen: u64) {
+        let mut state = lock(&self.state);
+        if state.work == seen
+            && let Starts::WhenFree { asked, .. } = &mut state.starts
+            && asked.is_some_and(|asked| everything || asked == Now::What)
+        {
+            *asked = None;
+            state.paused = true;
+            state.epoch += 1;
+            self.changed.notify_all();
+        }
+    }
+
+    pub fn let_run(&self, on: bool) {
+        let mut state = lock(&self.state);
+        if state.starts
+            == (Starts::WhenFree {
+                asked: None,
+                stopped: false,
+            })
+            && state.paused == on
+        {
+            state.paused = !on;
+            state.epoch += 1;
+            state.work += u64::from(on);
+            self.changed.notify_all();
+        }
+    }
+
+    /// Whether indexing is held back until the computer is free or the user asks for it.
+    pub fn holds_back(&self) -> bool {
+        let state = lock(&self.state);
+        state.paused && state.starts != Starts::AtOnce
+    }
+
+    pub fn wait_while_held_back(&self, seen: u64) {
+        let state = lock(&self.state);
+        drop(
+            self.changed
+                .wait_while(state, |state| {
+                    state.paused && state.starts != Starts::AtOnce && state.work == seen && !state.shut
+                })
+                .unwrap_or_else(|e| e.into_inner()),
+        );
     }
 
     pub fn is_turbo(&self) -> bool {
@@ -360,6 +458,14 @@ impl Shared {
         self.control.set_paused(paused);
         Ok(())
     }
+
+    /// A pause ends with the work it was for, unless indexing only starts when the computer is free.
+    pub fn end_pause_if_idle(&self, store: &Store) -> store::Result<()> {
+        if self.control.starts() == Starts::AtOnce && self.control.is_paused() && !lock(&self.progress).is_active() {
+            self.set_paused(store, false)?;
+        }
+        Ok(())
+    }
 }
 
 pub struct Index {
@@ -371,6 +477,15 @@ pub struct Index {
     examples: crate::examples::Examples,
     lists_version: AtomicU64,
     roots: Mutex<Option<(u64, Arc<Vec<PathBuf>>)>>,
+}
+
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+pub enum Standing {
+    AtOnce,
+    Waiting,
+    Running,
+    UpToDate,
+    Stopped,
 }
 
 #[derive(Serialize, Debug, PartialEq, Eq, Clone, Copy)]
@@ -578,10 +693,7 @@ impl Index {
     }
 
     fn end_pause_if_idle(&self, store: &Store) -> Result<(), String> {
-        if self.shared.control.is_paused() && !lock(&self.shared.progress).is_active() {
-            self.shared.set_paused(store, false)?;
-        }
-        Ok(())
+        Ok(self.shared.end_pause_if_idle(store)?)
     }
 
     pub fn stop_indexing(&self) -> Result<(), String> {
@@ -1061,6 +1173,30 @@ impl Index {
         self.shared.control.more_work();
     }
 
+    /// From now on indexing waits until the computer isn't being used, or until the user asks for it.
+    pub fn only_when_free(&self) {
+        let stopped = lock(&self.shared.store).is_stopped().unwrap_or(false);
+        self.shared.control.start_when_free(stopped);
+        crate::caretaker::spawn(Arc::downgrade(&self.shared));
+    }
+
+    pub fn standing(&self) -> Standing {
+        match self.shared.control.starts() {
+            Starts::AtOnce => Standing::AtOnce,
+            Starts::WhenFree { .. } if !self.shared.control.is_paused() => {
+                let busy = self.shared.is_busy() || !lock(&self.shared.quiet).is_empty();
+                if busy { Standing::Running } else { Standing::UpToDate }
+            }
+            Starts::WhenFree { stopped: true, .. } => Standing::Stopped,
+            Starts::WhenFree { .. } => Standing::Waiting,
+        }
+    }
+
+    /// Whether the user asked for the indexing that is going on, rather than it having started by itself.
+    pub fn was_asked(&self) -> bool {
+        !matches!(self.shared.control.starts(), Starts::WhenFree { asked: None, .. })
+    }
+
     pub fn stats(&self) -> Stats {
         Stats {
             files: self.shared.counts.files(),
@@ -1075,8 +1211,13 @@ impl Index {
     pub fn progress(&self) -> Option<Progress> {
         let paused = self.shared.control.is_paused();
         let turbo = self.shared.control.is_turbo();
+        let waiting = self.standing() == Standing::Waiting;
         let indexing = lock(&self.shared.progress).snapshot(paused);
-        indexing.map(|progress| Progress { turbo, ..progress }).or_else(|| {
+        indexing.map(|progress| Progress {
+                turbo,
+                waiting,
+                ..progress
+            }).or_else(|| {
             let Refining { left, total } = self.shared.refining();
             (left > 0).then(|| Progress {
                 name: "Refining index".into(),
@@ -1090,6 +1231,7 @@ impl Index {
                 refining: true,
                 folders: Vec::new(),
                 turbo,
+                waiting,
             })
         })
     }
@@ -1154,6 +1296,7 @@ impl Index {
 
     pub fn check_for_added_types(&self) {
         self.check_for_changes();
+        self.shared.control.start_now(Now::Everything);
         if self.shared.always_full_speed.load(Ordering::SeqCst) {
             self.shared.asked_checks.store(true, Ordering::SeqCst);
             self.shared.set_turbo(true);
@@ -1187,7 +1330,9 @@ impl Index {
         *lock(&self.watching) = Some(crate::watch::poll(self.chores(), every, after_asking, at_most_every));
     }
 
+    /// A window is being shown.
     pub fn look_soon(&self) {
+        self.shared.embedder.expect_a_search();
         if let Some(watching) = lock(&self.watching).as_ref() {
             watching.look_soon();
         }
@@ -1195,6 +1340,14 @@ impl Index {
 
     pub fn set_paused(&self, paused: bool) -> Result<(), String> {
         let store = lock(&self.shared.store);
+        if self.shared.control.starts() != Starts::AtOnce {
+            store.set_stopped(paused)?;
+            self.shared.control.start_when_free(paused);
+            if !paused {
+                self.shared.control.start_now(Now::Everything);
+            }
+            return Ok(());
+        }
         if paused && !self.shared.is_busy() {
             return Ok(());
         }
@@ -1202,6 +1355,12 @@ impl Index {
         if !paused {
             self.shared.control.more_work();
         }
+        Ok(())
+    }
+
+    pub fn set_automatic(&self, on: bool) -> Result<(), String> {
+        lock(&self.shared.store).set_stopped(!on)?;
+        self.shared.control.start_when_free(!on);
         Ok(())
     }
 
@@ -1263,12 +1422,20 @@ impl Index {
             return Ok(());
         }
         let ids = store.add_jobs(roots)?;
-        if !lock(&self.shared.progress).is_active() {
-            self.shared.set_paused(store, false)?;
+        let active = lock(&self.shared.progress).is_active();
+        match self.shared.control.starts() {
+            Starts::AtOnce if !active => self.shared.set_paused(store, false)?,
+            _ => {}
         }
         let already = store.files_under_each(roots).unwrap_or_else(|_| vec![0; roots.len()]);
         for ((id, root), already) in ids.into_iter().zip(roots).zip(already) {
             self.queue_job_counted(id, root.clone(), already, counted(root));
+        }
+        // Only once the jobs are there: with nothing to do it would go back to waiting.
+        if let Starts::WhenFree { stopped, .. } = self.shared.control.starts()
+            && (!active || !stopped)
+        {
+            self.shared.control.start_now(Now::What);
         }
         if self.shared.always_full_speed.load(Ordering::SeqCst) {
             self.shared.set_turbo(true);
@@ -2069,6 +2236,85 @@ mod tests {
             Index::open(&f.data, embedder()).unwrap().status(&f.photos),
             IndexStatus::Indexed
         );
+    }
+
+    fn holds_still(f: &Fixture, files: i64) {
+        thread::sleep(Duration::from_millis(400));
+        assert_eq!(f.count("files"), files);
+    }
+
+    #[test]
+    fn waits_until_the_computer_is_free() {
+        let f = Fixture::new("free");
+        f.index.set(&f.photos, true).unwrap();
+        f.settle();
+        let control = &f.index.shared.control;
+        control.start_when_free(false);
+
+        fs::write(f.photos.join("new.jpg"), "x").unwrap();
+        f.index.check_for_changes();
+        holds_still(&f, 4);
+        assert_eq!(f.index.standing(), Standing::Waiting);
+
+        control.let_run(true);
+        wait_until("the new file is indexed", || f.count("files") == 5);
+        assert!(!f.index.was_asked());
+
+        control.let_run(false);
+        fs::write(f.photos.join("newer.jpg"), "x").unwrap();
+        f.index.check_for_changes();
+        holds_still(&f, 5);
+    }
+
+    #[test]
+    fn what_is_asked_for_is_indexed_at_once_and_then_it_waits_again() {
+        let f = Fixture::new("asked");
+        f.index.shared.control.start_when_free(false);
+        f.index.set(&f.photos, true).unwrap();
+        f.settle();
+        assert_eq!(f.count("files"), 4);
+        wait_until("it waits again", || f.index.standing() == Standing::Waiting);
+
+        fs::write(f.photos.join("new.jpg"), "x").unwrap();
+        f.index.check_for_changes();
+        holds_still(&f, 4);
+        f.index.set_paused(false).unwrap();
+        wait_until("the new file is indexed", || f.count("files") == 5);
+        wait_until("it waits again", || f.index.standing() == Standing::Waiting);
+    }
+
+    #[test]
+    fn a_stop_lasts_until_the_user_ends_it() {
+        let f = Fixture::new("stopped");
+        f.index.shared.control.start_when_free(false);
+        f.index.set_paused(true).unwrap();
+        assert_eq!(f.index.standing(), Standing::Stopped);
+        assert!(lock(&f.index.shared.store).is_stopped().unwrap(), "it is kept for the next start");
+
+        f.index.shared.control.let_run(true);
+        assert_eq!(f.index.standing(), Standing::Stopped, "a free computer doesn't end it");
+        f.index.set(&f.photos, true).unwrap();
+        f.settle();
+        wait_until("it is stopped again", || f.index.standing() == Standing::Stopped);
+
+        f.index.set_automatic(true).unwrap();
+        assert_eq!(f.index.standing(), Standing::Waiting);
+        assert!(!lock(&f.index.shared.store).is_stopped().unwrap());
+    }
+
+    #[test]
+    fn unfinished_work_waits_too() {
+        let (root, data, photos) = interrupted_run("unfinished-free", false);
+        let f = open(root, data, photos);
+        f.settle();
+        let control = &f.index.shared.control;
+        control.start_when_free(false);
+        lock(&f.index.shared.store).add_job(&f.photos).unwrap();
+        fs::write(f.photos.join("new.jpg"), "x").unwrap();
+        f.index.queue_job_having_done(99, f.photos.clone(), 0);
+        holds_still(&f, 4);
+        control.let_run(true);
+        wait_until("the new file is indexed", || f.count("files") == 5);
     }
 
     #[test]

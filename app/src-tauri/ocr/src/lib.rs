@@ -248,6 +248,14 @@ impl Lazy {
         true
     }
 
+    /// Frees what was loaded. It is loaded again for the next picture.
+    pub fn put_away(&self) {
+        let mut loaded = self.lock();
+        if loaded.ocr.take().is_some() {
+            loaded.ready = false;
+        }
+    }
+
     fn lock(&self) -> std::sync::MutexGuard<'_, Loaded> {
         self.loaded.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
     }

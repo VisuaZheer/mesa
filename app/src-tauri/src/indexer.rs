@@ -44,6 +44,14 @@ pub fn work(shared: &Shared) {
             do_run(shared, run);
             continue;
         }
+        shared.control.finished(false, seen);
+        if shared.control.holds_back() {
+            shared.set_turbo(false);
+            power::follow(true);
+            power::keep_pace(false);
+            shared.control.wait_while_held_back(seen);
+            continue;
+        }
         if !shared.is_busy() {
             let asked =
                 shared.asked_checks.load(std::sync::atomic::Ordering::SeqCst) && !lock(&shared.quiet).is_empty();
@@ -64,6 +72,7 @@ pub fn work(shared: &Shared) {
             continue;
         }
         power::keep_pace(false);
+        shared.control.finished(true, seen);
         if shared.control.wait_for_work(seen) {
             break;
         }
@@ -225,9 +234,7 @@ fn work_on(shared: &Shared, job: Job) {
         eprintln!("Mesa: couldn't mark indexing of {} as done: {e}", job.root.display());
     }
 
-    if shared.control.is_paused() && !lock(&shared.progress).is_active() {
-        let _ = shared.set_paused(&store, false);
-    }
+    let _ = shared.end_pause_if_idle(&store);
     drop(store);
 }
 
@@ -270,10 +277,8 @@ fn walk_files(shared: &Shared, mine: Vec<Job>) {
 }
 
 fn end_pause_if_idle(shared: &Shared) {
-    if shared.control.is_paused() && !lock(&shared.progress).is_active() {
-        let store = lock(&shared.store);
-        let _ = shared.set_paused(&store, false);
-    }
+    let store = lock(&shared.store);
+    let _ = shared.end_pause_if_idle(&store);
 }
 
 fn check(shared: &Shared, path: &Path) {
@@ -291,10 +296,7 @@ fn check(shared: &Shared, path: &Path) {
     if lock(&shared.progress).has_waiting() {
         lock(&shared.quiet).again(path.to_owned());
     }
-    if shared.control.is_paused() && !lock(&shared.progress).is_active() {
-        let store = lock(&shared.store);
-        let _ = shared.set_paused(&store, false);
-    }
+    end_pause_if_idle(shared);
 }
 
 pub fn is_gone(path: &Path) -> bool {
@@ -331,6 +333,9 @@ fn await_counts(shared: &Shared, ticket: u64) {
 pub fn count_ahead(shared: &Shared, wake: Receiver<()>) {
     while wake.recv().is_ok() {
         loop {
+            if shared.control.holds_back() {
+                shared.control.wait_while_paused();
+            }
             let next = lock(&shared.progress).next_to_count();
             let Some((ticket, root)) = next else { break };
             count_files(shared, ticket, &root);
@@ -349,7 +354,12 @@ fn count_files(shared: &Shared, ticket: u64, root: &Path) {
         shared,
         root,
         |path| shared.is_indexed(path),
-        || lock(&shared.progress).has(ticket),
+        || {
+            if shared.control.holds_back() {
+                shared.wait_while_paused_for(Some(ticket));
+            }
+            lock(&shared.progress).has(ticket)
+        },
         found_in,
     );
     if found > 0 && browse::is_file_like(root) {

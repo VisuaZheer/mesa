@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod browse;
+mod caretaker;
 #[cfg(target_os = "macos")]
 mod cgimage;
 mod clipboard;
@@ -71,7 +72,26 @@ fn add_tray_icon(app: &tauri::App, search_key: Option<&str>) -> tauri::Result<()
     let search = MenuItem::with_id(app, "search", hotkey::tray_text(search_key), true, None::<&str>)?;
     app.manage(hotkey::TrayItem(search.clone()));
     let quit = MenuItem::with_id(app, "quit", "Quit Mesa", true, None::<&str>)?;
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    #[cfg(windows)]
+    let menu = {
+        use surface::tray::{AUTOMATIC, Items, NOW};
+        let status = MenuItem::with_id(app, "status", "Indexing waits until the PC is free", false, None::<&str>)?;
+        let now = MenuItem::with_id(app, NOW, "Index Now", true, None::<&str>)?;
+        let automatic = tauri::menu::CheckMenuItem::with_id(
+            app,
+            AUTOMATIC,
+            "Index Automatically When the PC Is Free",
+            true,
+            true,
+            None::<&str>,
+        )?;
+        let line = tauri::menu::PredefinedMenuItem::separator(app)?;
+        let last_line = tauri::menu::PredefinedMenuItem::separator(app)?;
+        let menu = Menu::with_items(app, &[&open, &search, &line, &status, &now, &automatic, &last_line, &quit])?;
+        app.manage(Items { status, now, automatic });
+        menu
+    };
+    #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
     let menu = Menu::with_items(app, &[&open, &search, &quit])?;
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     let menu = {
@@ -95,6 +115,8 @@ fn add_tray_icon(app: &tauri::App, search_key: Option<&str>) -> tauri::Result<()
                     eprintln!("Mesa: {e}");
                 }
             }
+            #[cfg(windows)]
+            id @ (surface::tray::NOW | surface::tray::AUTOMATIC) => surface::tray::act(app, id),
             "open" => main_window::show(app),
             "search" => widget::show(app),
             update::MENU_ID => update::open_dialog(app),
@@ -178,9 +200,6 @@ fn main() {
     };
     main_window::keep_hidden_at_start(startup::starts_without_window());
     let previews = thumbnail::PreviewServer::start();
-    if claim.is_some() {
-        reader::start();
-    }
     let kept_previews = previews.clone();
     let managed_previews = previews.clone();
 
@@ -227,7 +246,6 @@ fn main() {
             startup::stay_out_of_relaunch_at_login();
             #[cfg(target_os = "linux")]
             page_scale::watch();
-            main_window::fit_to_page_scale(app);
             let Some(claim) = claim else {
                 std::process::exit(0);
             };
@@ -243,9 +261,11 @@ fn main() {
             let resources = app.path().resource_dir().ok();
             let settings = settings::SettingsStore::open(&dir);
             let embedder = embed::for_this_platform(&dir, resources.as_deref(), settings.get().device());
+            // Only looks whether the model is there: it is loaded for a search or for indexing, and put away after.
             embedder.warm_up();
             let index = index::Index::open_with(&dir, embedder, false, settings.get().indexed_before())
                 .map_err(|e| format!("Couldn't open the index in {}: {e}", dir.display()))?;
+            index.only_when_free();
             index.set_always_full_speed(settings.get().always_full_speed);
             index.index_breadth_first();
             let access = folder_access::FolderAccess::open(&dir, app.path().home_dir().ok().as_deref());
@@ -269,10 +289,7 @@ fn main() {
                 widget::show_soon(app.handle());
             }
             main_window::set_up_dock(app);
-            main_window::watch_full_screen(app);
-            widget::float_over_everything(app.handle());
-            system_menu::install(app.handle());
-            main_window::show_if_the_page_does_not(app);
+            main_window::open_at_start(app)?;
             update::start(app.handle());
             app.resources_table().add(claim.ready(app.handle(), &dir));
             Ok(())
@@ -348,6 +365,7 @@ fn main() {
             commands::show_main,
             commands::set_widget_boxes,
             commands::widget_fills_screen,
+            commands::widget_is_shown,
             commands::update_status,
             commands::check_for_updates,
             commands::install_update,
@@ -356,6 +374,8 @@ fn main() {
         .build(context)
         .expect("error while building tauri application")
         .run(|app, event| match event {
+            // Mesa goes on without any window; only quitting has a code.
+            tauri::RunEvent::ExitRequested { code: None, api, .. } => api.prevent_exit(),
             #[cfg(target_os = "macos")]
             tauri::RunEvent::Reopen { .. } => main_window::show(app),
             tauri::RunEvent::Exit => {

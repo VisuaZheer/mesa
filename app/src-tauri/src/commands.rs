@@ -906,6 +906,11 @@ pub fn set_widget_boxes(window: tauri::WebviewWindow, boxes: Vec<[f64; 4]>) {
 }
 
 #[tauri::command]
+pub fn widget_is_shown() -> bool {
+    crate::widget::is_shown()
+}
+
+#[tauri::command]
 pub fn widget_fills_screen() -> bool {
     crate::widget::fills_screen()
 }

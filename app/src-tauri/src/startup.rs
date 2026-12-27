@@ -87,8 +87,8 @@ fn can_change() -> bool {
     if is_portable() {
         return true;
     }
-    #[cfg(windows)]
-    if tauri::utils::platform::bundle_type().is_none() {
+    // A copy that runs on other data is for testing, and must leave the sign-in entry alone.
+    if std::env::var_os("MESA_DATA_DIR").is_some_and(|dir| !dir.is_empty()) {
         return false;
     }
     !(cfg!(target_os = "macos") && std::env::current_exe().is_ok_and(|exe| not_installed(&exe)))

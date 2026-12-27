@@ -132,6 +132,7 @@ pub fn lines(progress: &Progress) -> Lines {
         refining,
         folders: _,
         turbo: _,
+        waiting: _,
     } = progress;
     let title = if *refining {
         "index".into()
@@ -184,12 +185,18 @@ pub fn start(app: AppHandle, data_dir: PathBuf) {
         };
         let mut surface = platform(&app, &data_dir, act);
         let mut controller = Controller::default();
+        #[cfg(windows)]
+        let mut tray = tray::Shown::default();
         loop {
             thread::sleep(LOOK_EVERY);
             if let Some(why) = surface.gone() {
                 controller.gone(why);
             }
-            let progress = app.state::<Index>().progress();
+            let index = app.state::<Index>();
+            #[cfg(windows)]
+            tray.follow(&app, index.standing());
+            // What starts by itself doesn't announce itself.
+            let progress = index.progress().filter(|_| index.was_asked());
             match controller.observe(Instant::now(), progress.as_ref()) {
                 Some(Step::Show) => surface.show(progress.as_ref().expect("shown only with progress")),
                 Some(Step::Update) => {
@@ -237,6 +244,63 @@ fn platform(app: &AppHandle, _: &Path, _: Arc<dyn Fn(Action) + Send + Sync>) -> 
 #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
 fn platform(_: &AppHandle, _: &Path, _: Arc<dyn Fn(Action) + Send + Sync>) -> Box<dyn Surface> {
     Box::new(Nowhere)
+}
+
+#[cfg(windows)]
+pub mod tray {
+    use tauri::{
+        AppHandle, Manager, Wry,
+        menu::{CheckMenuItem, MenuItem},
+    };
+
+    use crate::index::{Index, Standing};
+
+    pub const NOW: &str = "indexing-now";
+    pub const AUTOMATIC: &str = "indexing-automatic";
+
+    pub struct Items {
+        pub status: MenuItem<Wry>,
+        pub now: MenuItem<Wry>,
+        pub automatic: CheckMenuItem<Wry>,
+    }
+
+    #[derive(Default)]
+    pub struct Shown(Option<Standing>);
+
+    impl Shown {
+        pub fn follow(&mut self, app: &AppHandle, standing: Standing) {
+            if self.0 == Some(standing) {
+                return;
+            }
+            let Some(items) = app.try_state::<Items>() else { return };
+            self.0 = Some(standing);
+            let _ = items.status.set_text(match standing {
+                Standing::Waiting => "Indexing waits until the PC is free",
+                Standing::Running | Standing::AtOnce => "Indexing",
+                Standing::UpToDate => "Everything is indexed",
+                Standing::Stopped => "Indexing is off",
+            });
+            let _ = items.now.set_text(if standing == Standing::Running {
+                "Pause Indexing"
+            } else {
+                "Index Now"
+            });
+            let _ = items.automatic.set_checked(standing != Standing::Stopped);
+        }
+    }
+
+    pub fn act(app: &AppHandle, id: &str) {
+        let index = app.state::<Index>();
+        let standing = index.standing();
+        let done = if id == NOW {
+            index.set_paused(standing == Standing::Running)
+        } else {
+            index.set_automatic(standing == Standing::Stopped)
+        };
+        if let Err(e) = done {
+            eprintln!("Mesa: {e}");
+        }
+    }
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]

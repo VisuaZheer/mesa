@@ -1,9 +1,14 @@
 use std::{
-    sync::atomic::{AtomicBool, Ordering},
+    sync::{
+        Mutex,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    },
     time::Duration,
 };
 
-use tauri::{AppHandle, Emitter, LogicalSize, Manager, WebviewWindow, Window};
+use tauri::{AppHandle, Emitter, LogicalSize, Manager, WebviewWindow, WebviewWindowBuilder, Window};
+
+use crate::index::lock;
 
 pub const LABEL: &str = "main";
 const HIDDEN_EVENT: &str = "main-hidden";
@@ -24,6 +29,77 @@ static RESET_ON_SHOW: AtomicBool = AtomicBool::new(false);
 static REVEALING: AtomicBool = AtomicBool::new(false);
 static OPENING: AtomicBool = AtomicBool::new(false);
 
+/// A closed window's page takes hundreds of megabytes, so it is put away soon after closing.
+const KEPT_AFTER_CLOSING: Duration = Duration::from_secs(60);
+static MAKING: Mutex<Vec<&'static str>> = Mutex::new(Vec::new());
+static GO_TO: Mutex<Option<String>> = Mutex::new(None);
+static CLOSED: AtomicU64 = AtomicU64::new(0);
+
+/// Makes a window of the configuration. On Windows this never comes back when it is done while handling an event,
+/// so it has its own thread.
+pub fn make(app: &AppHandle, label: &'static str, then: impl FnOnce(&AppHandle) + Send + 'static) {
+    {
+        let mut making = lock(&MAKING);
+        if making.contains(&label) {
+            return;
+        }
+        making.push(label);
+    }
+    let app = app.clone();
+    std::thread::spawn(move || {
+        let made = make_now(&app, label);
+        lock(&MAKING).retain(|other| *other != label);
+        match made {
+            Ok(()) => then(&app),
+            Err(e) => eprintln!("Mesa: couldn't make the {label} window: {e}"),
+        }
+    });
+}
+
+fn make_now(app: &AppHandle, label: &str) -> tauri::Result<()> {
+    if app.get_webview_window(label).is_some() {
+        return Ok(());
+    }
+    let config = app.config().app.windows.iter().find(|window| window.label == label);
+    let config = config.ok_or(tauri::Error::WindowNotFound)?;
+    WebviewWindowBuilder::from_config(app, config)?.build()?;
+    fit_to_page_scale(app, label);
+    if label == crate::widget::LABEL {
+        crate::widget::float_over_everything(app);
+    } else {
+        watch_full_screen(app);
+    }
+    let on_main = app.clone();
+    app.run_on_main_thread(move || crate::system_menu::install(&on_main))
+}
+
+/// Destroys a hidden window after a while. `is_current` tells whether it has stayed hidden all that time.
+pub fn put_away_later(app: &AppHandle, label: &'static str, is_current: impl Fn() -> bool + Send + 'static) {
+    let app = app.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(KEPT_AFTER_CLOSING);
+        if is_current()
+            && let Some(window) = app.get_webview_window(label)
+            && !window.is_visible().unwrap_or(true)
+        {
+            let _ = window.destroy();
+        }
+    });
+}
+
+/// Makes the window at the start, unless Mesa starts in the background. Its page shows it once it is painted.
+pub fn open_at_start(app: &tauri::App) -> tauri::Result<()> {
+    if KEEP_HIDDEN.load(Ordering::SeqCst) {
+        return Ok(());
+    }
+    make_now(app.handle(), LABEL)?;
+    if let Some(index) = app.try_state::<crate::index::Index>() {
+        index.look_soon();
+    }
+    show_if_the_page_does_not(app.handle());
+    Ok(())
+}
+
 pub fn keep_hidden_at_start(hidden: bool) {
     KEEP_HIDDEN.store(hidden, Ordering::SeqCst);
 }
@@ -41,7 +117,7 @@ fn dock_icon(app: &AppHandle, shown: bool) {
 #[cfg(target_os = "macos")]
 const FULL_SCREEN_EVENT: &str = "full-screen";
 
-pub fn watch_full_screen(app: &tauri::App) {
+pub fn watch_full_screen(app: &AppHandle) {
     #[cfg(target_os = "macos")]
     if let Some(window) = app.get_webview_window("main") {
         let on_window = window.clone();
@@ -172,6 +248,9 @@ fn set_alpha(window: &WebviewWindow, alpha: f64) {
 pub fn show_at_start(window: &WebviewWindow) {
     if !KEEP_HIDDEN.load(Ordering::SeqCst) && !SHOWN_ONCE.swap(true, Ordering::SeqCst) {
         bring_up(window, true);
+        if let Some(screen) = lock(&GO_TO).take() {
+            let _ = window.emit_to(LABEL, NAVIGATE_EVENT, screen);
+        }
     }
 }
 
@@ -179,14 +258,19 @@ pub fn show(app: &AppHandle) {
     if let Some(index) = app.try_state::<crate::index::Index>() {
         index.look_soon();
     }
+    CLOSED.fetch_add(1, Ordering::SeqCst);
     KEEP_HIDDEN.store(false, Ordering::SeqCst);
-    SHOWN_ONCE.store(true, Ordering::SeqCst);
     if let Some(window) = app.get_webview_window(LABEL) {
+        SHOWN_ONCE.store(true, Ordering::SeqCst);
         bring_up(&window, false);
+        return;
     }
+    SHOWN_ONCE.store(false, Ordering::SeqCst);
+    RESET_ON_SHOW.store(false, Ordering::SeqCst);
+    make(app, LABEL, show_if_the_page_does_not);
 }
 
-pub fn show_if_the_page_does_not(app: &tauri::App) {
+pub fn show_if_the_page_does_not(app: &AppHandle) {
     let Some(window) = app.get_webview_window(LABEL) else {
         return;
     };
@@ -202,6 +286,8 @@ pub fn closed(window: &Window) {
     dock_icon(window.app_handle(), false);
     RESET_ON_SHOW.store(true, Ordering::SeqCst);
     let _ = window.emit_to(window.label(), HIDDEN_EVENT, ());
+    let closed = CLOSED.fetch_add(1, Ordering::SeqCst) + 1;
+    put_away_later(window.app_handle(), LABEL, move || CLOSED.load(Ordering::SeqCst) == closed);
 }
 
 fn reset(window: &WebviewWindow) {
@@ -250,28 +336,31 @@ fn configured_size(window: &WebviewWindow) -> Option<(LogicalSize<f64>, Option<L
     ))
 }
 
-pub fn fit_to_page_scale(app: &tauri::App) {
+fn fit_to_page_scale(app: &AppHandle, label: &str) {
     if crate::page_scale::factor() == 1.0 {
         return;
     }
-    for label in [LABEL, crate::widget::LABEL] {
-        let Some(window) = app.get_webview_window(label) else {
-            continue;
-        };
-        let Some((size, least)) = configured_size(&window) else {
-            continue;
-        };
-        if least.is_some() {
-            let _ = window.set_min_size(least);
-        }
-        let _ = window.set_size(size);
-        if label == LABEL {
-            let _ = window.center();
-        }
+    let Some(window) = app.get_webview_window(label) else {
+        return;
+    };
+    let Some((size, least)) = configured_size(&window) else {
+        return;
+    };
+    if least.is_some() {
+        let _ = window.set_min_size(least);
+    }
+    let _ = window.set_size(size);
+    if label == LABEL {
+        let _ = window.center();
     }
 }
 
 pub fn open_from_widget(app: &AppHandle, screen: String) {
+    if app.get_webview_window(LABEL).is_none() {
+        *lock(&GO_TO) = Some(screen);
+        show(app);
+        return;
+    }
     OPENING.store(true, Ordering::SeqCst);
     let _ = app.emit_to(LABEL, NAVIGATE_EVENT, screen);
     let app = app.clone();

@@ -18,14 +18,11 @@ use super::{
     model::{self, ModelState, ModelStatus},
     pipeline::Backend,
     prepare::Prepared,
-    prime,
 };
 use crate::index::lock;
-#[cfg(test)]
-use std::sync::atomic::AtomicUsize;
 use std::sync::{
     Arc, Mutex, OnceLock,
-    atomic::{AtomicBool, AtomicU64, Ordering},
+    atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
 };
 
 pub const TEXT_MODEL: &str = "embeddinggemma-2-Q8_0.gguf";
@@ -37,6 +34,11 @@ const SERVER: &str = if cfg!(windows) {
 };
 
 const SLOTS: usize = 8;
+const TEXT_SLOTS: usize = 2;
+const QUERY_TOKENS: usize = 512;
+const QUERY_THREADS: usize = 4;
+const QUERY_KEPT: Duration = Duration::from_secs(120);
+const INDEXING_KEPT: Duration = Duration::from_secs(10);
 const TOKENS_PER_SLOT: usize = 2048;
 const START_TIMEOUT: Duration = Duration::from_secs(180);
 const PORT_TRIES: usize = 3;
@@ -132,9 +134,35 @@ struct Connection {
     generation: u64,
 }
 
+/// How much of the model is loaded. Each one can do what those before it can, and gives the same vectors.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Load {
+    /// The text half on the processor, for a search: no video memory.
+    Query,
+    /// The text half, for indexing text.
+    Text,
+    /// Everything, for pictures and sound.
+    Full,
+}
+
+impl Load {
+    fn needed_for(batch: &[&Prepared]) -> Self {
+        if batch.iter().all(|prepared| matches!(prepared, Prepared::Text(_))) {
+            Load::Text
+        } else {
+            Load::Full
+        }
+    }
+
+    fn kept_for(self) -> Duration {
+        if self == Load::Query { QUERY_KEPT } else { INDEXING_KEPT }
+    }
+}
+
 struct Running {
     child: Option<Child>,
     connection: Connection,
+    load: Load,
 }
 
 impl Drop for Running {
@@ -151,6 +179,8 @@ pub struct LlamaServer {
     device: Mutex<Device>,
     running: Mutex<Option<Running>>,
     generation: AtomicU64,
+    asking: AtomicUsize,
+    used: Mutex<Instant>,
     gpu: OnceLock<Option<FoundGpu>>,
     model: Arc<ModelState>,
     source: Option<model::Sources>,
@@ -171,6 +201,8 @@ impl LlamaServer {
             device: Mutex::new(Device::Auto),
             running: Mutex::new(None),
             generation: AtomicU64::new(0),
+            asking: AtomicUsize::new(0),
+            used: Mutex::new(Instant::now()),
             gpu: OnceLock::new(),
             model: Arc::new(ModelState::new(ModelStatus::Starting)),
             source: None,
@@ -248,7 +280,7 @@ impl LlamaServer {
         *lock(&self.device) = device;
     }
 
-    fn connection(&self) -> Result<Connection, Error> {
+    fn connection(&self, load: Load) -> Result<Connection, Error> {
         self.ensure_model()?;
         let mut running = lock(&self.running);
         if let Some(server) = running.as_mut() {
@@ -256,13 +288,19 @@ impl LlamaServer {
                 .child
                 .as_mut()
                 .is_none_or(|child| matches!(child.try_wait(), Ok(None)));
-            if alive {
+            if alive && server.load >= load {
                 return Ok(server.connection.clone());
             }
+            self.generation.fetch_add(1, Ordering::SeqCst);
             *running = None;
         }
-        let (server, used) = start_or_fall_back(*lock(&self.device), |device| self.launch_new(device))?;
-        *lock(&self.device) = used;
+        let server = if load == Load::Query {
+            self.launch_new(*lock(&self.device), load)?
+        } else {
+            let (server, used) = start_or_fall_back(*lock(&self.device), |device| self.launch_new(device, load))?;
+            *lock(&self.device) = used;
+            server
+        };
         let connection = server.connection.clone();
         *running = Some(server);
         Ok(connection)
@@ -272,16 +310,19 @@ impl LlamaServer {
         self.gpu.get_or_init(|| find_gpu(&self.locations)).clone()
     }
 
-    fn launch_new(&self, device: Device) -> Result<Running, Error> {
-        let device = if self.shared_gpu().is_some() {
+    fn launch_new(&self, device: Device, load: Load) -> Result<Running, Error> {
+        let device = if load == Load::Query || self.shared_gpu().is_some() {
             Device::Cpu
         } else {
             device
         };
-        let gpu = self.found_gpu();
+        let gpu = if device == Device::Auto { self.found_gpu() } else { None };
         let pinned = gpu.as_ref().filter(|gpu| gpu.pinned).map(|gpu| gpu.id.as_str());
-        self.model.set(ModelStatus::Starting);
-        let mut server = launch(&self.locations, device, pinned).inspect_err(|e| {
+        if self.model.get() != ModelStatus::Ready {
+            self.model.set(ModelStatus::Starting);
+        }
+        let started = Instant::now();
+        let mut server = launch(&self.locations, device, pinned, load).inspect_err(|e| {
             self.model.set(ModelStatus::Failed {
                 reason: e.0.clone(),
                 setup: false,
@@ -292,12 +333,17 @@ impl LlamaServer {
         if let Some(child) = &server.child {
             crate::power::never_throttle(child);
         }
-        if device == Device::Auto && self.gpu().is_some() {
-            self.model.set(ModelStatus::Preparing);
-            prime_in_the_background(server.connection.clone(), self.model.clone());
-        } else {
-            self.model.set(ModelStatus::Ready);
-        }
+        self.model.set(ModelStatus::Ready);
+        *lock(&self.used) = Instant::now();
+        eprintln!(
+            "Mesa: the model is loaded for {} ({} ms)",
+            match load {
+                Load::Query => "a search",
+                Load::Text => "indexing text",
+                Load::Full => "indexing pictures and sound",
+            },
+            started.elapsed().as_millis()
+        );
         Ok(server)
     }
 
@@ -311,8 +357,24 @@ impl LlamaServer {
         }
     }
 
-    fn attempt(&self, batch: &[&Prepared]) -> Result<Vec<Result<Vec<f32>, String>>, Error> {
-        let connection = self.connection()?;
+    fn ask(&self, batch: &[&Prepared], load: Load) -> Result<Vec<Result<Vec<f32>, String>>, Error> {
+        let _asking = Asking::of(self);
+        for _ in 0..RETRIES_AFTER_A_CHANGE {
+            let before = self.generation.load(Ordering::SeqCst);
+            match self.attempt(batch, load) {
+                Err(_) if self.generation.load(Ordering::SeqCst) != before => {
+                    #[cfg(test)]
+                    RETRIED.fetch_add(1, Ordering::SeqCst);
+                    continue;
+                }
+                result => return result,
+            }
+        }
+        self.attempt(batch, load)
+    }
+
+    fn attempt(&self, batch: &[&Prepared], load: Load) -> Result<Vec<Result<Vec<f32>, String>>, Error> {
+        let connection = self.connection(load)?;
         match self.post(&connection, batch)? {
             Ok(vectors) => Ok(vectors.into_iter().map(Ok).collect()),
             Err(_) if batch.len() > 1 => batch
@@ -333,6 +395,22 @@ impl LlamaServer {
             self.lost(connection.generation);
             Error(format!("lost contact with the embedding server: {what}"))
         })
+    }
+}
+
+struct Asking<'a>(&'a LlamaServer);
+
+impl<'a> Asking<'a> {
+    fn of(server: &'a LlamaServer) -> Self {
+        server.asking.fetch_add(1, Ordering::SeqCst);
+        Self(server)
+    }
+}
+
+impl Drop for Asking<'_> {
+    fn drop(&mut self) {
+        *lock(&self.0.used) = Instant::now();
+        self.0.asking.fetch_sub(1, Ordering::SeqCst);
     }
 }
 
@@ -368,44 +446,50 @@ fn request(connection: &Connection, batch: &[&Prepared]) -> Result<Result<Vec<Ve
     parse_embeddings(&reply, batch.len()).map(Ok)
 }
 
-fn prime_in_the_background(connection: Connection, model: Arc<ModelState>) {
-    let spawned = thread::Builder::new().name("embedder-prime".into()).spawn({
-        let model = model.clone();
-        move || {
-            let started = Instant::now();
-            for batch in prime::batches() {
-                let batch: Vec<&Prepared> = batch.iter().collect();
-                if request(&connection, &batch).is_err() {
-                    break;
-                }
-            }
-            eprintln!("Mesa: the model is primed ({} ms)", started.elapsed().as_millis());
-            model.finish_preparing();
-        }
-    });
-    if spawned.is_err() {
-        model.finish_preparing();
-    }
-}
-
 impl Backend for LlamaServer {
     fn start(&self) -> Result<(), Error> {
-        self.connection().map(drop)
+        self.ensure_model()?;
+        if let Some(problem) = self.locations.problem() {
+            self.model.set(ModelStatus::Failed {
+                reason: problem.clone(),
+                setup: false,
+            });
+            return Err(Error(problem));
+        }
+        if self.model.get() == ModelStatus::Starting {
+            self.model.set(ModelStatus::Ready);
+        }
+        Ok(())
     }
 
     fn embed_batch(&self, batch: &[&Prepared]) -> Result<Vec<Result<Vec<f32>, String>>, Error> {
-        for _ in 0..RETRIES_AFTER_A_CHANGE {
-            let before = self.generation.load(Ordering::SeqCst);
-            match self.attempt(batch) {
-                Err(_) if self.generation.load(Ordering::SeqCst) != before => {
-                    #[cfg(test)]
-                    RETRIED.fetch_add(1, Ordering::SeqCst);
-                    continue;
-                }
-                result => return result,
-            }
+        self.ask(batch, Load::needed_for(batch))
+    }
+
+    fn embed_query(&self, query: &Prepared) -> Result<Vec<Result<Vec<f32>, String>>, Error> {
+        self.ask(&[query], Load::Query)
+    }
+
+    fn expect_a_search(&self) {
+        let _asking = Asking::of(self);
+        if self.locations.missing().is_empty()
+            && let Err(e) = self.connection(Load::Query)
+        {
+            eprintln!("Mesa: couldn't load the model for a search: {e}");
         }
-        self.attempt(batch)
+    }
+
+    fn put_away_unused(&self, indexing: bool) {
+        let mut running = lock(&self.running);
+        let unused = running.as_ref().is_some_and(|server| {
+            !(indexing && server.load > Load::Query)
+                && self.asking.load(Ordering::SeqCst) == 0
+                && lock(&self.used).elapsed() > server.load.kept_for()
+        });
+        if unused {
+            *running = None;
+            eprintln!("Mesa: the model is put away until it is needed");
+        }
     }
 
     fn stop(&self) {
@@ -426,8 +510,11 @@ impl Backend for LlamaServer {
         }
         *current = device;
         self.generation.fetch_add(1, Ordering::SeqCst);
-        *running = None;
-        *running = Some(self.launch_new(device)?);
+        if let Some(server) = running.take() {
+            let load = server.load;
+            drop(server);
+            *running = Some(self.launch_new(device, load)?);
+        }
         Ok(())
     }
 
@@ -681,13 +768,13 @@ impl From<Error> for Start {
     }
 }
 
-fn launch(locations: &Locations, device: Device, pinned: Option<&str>) -> Result<Running, Error> {
+fn launch(locations: &Locations, device: Device, pinned: Option<&str>, load: Load) -> Result<Running, Error> {
     if let Some(problem) = locations.problem() {
         return Err(Error(problem));
     }
     let mut tries = 1;
     loop {
-        match start(locations, device, pinned) {
+        match start(locations, device, pinned, load) {
             Ok(server) => return Ok(server),
             Err(Start::PortTaken(_)) if tries < PORT_TRIES => tries += 1,
             Err(Start::PortTaken(error) | Start::Failed(error)) => return Err(error),
@@ -695,7 +782,36 @@ fn launch(locations: &Locations, device: Device, pinned: Option<&str>) -> Result
     }
 }
 
-fn start(locations: &Locations, device: Device, pinned: Option<&str>) -> Result<Running, Start> {
+fn load_args(load: Load, picture_model: &Path) -> Vec<String> {
+    let (slots, tokens, threads) = match load {
+        Load::Query => (1, QUERY_TOKENS, QUERY_THREADS.min(server_threads())),
+        Load::Text => (TEXT_SLOTS, TOKENS_PER_SLOT, server_threads()),
+        Load::Full => (SLOTS, TOKENS_PER_SLOT, server_threads()),
+    };
+    let (tokens_together, threads) = ((slots * tokens).to_string(), threads.to_string());
+    let (slots, tokens) = (slots.to_string(), tokens.to_string());
+    let mut args: Vec<String> = [
+        ["-np", &slots],
+        ["-c", &tokens_together],
+        ["-b", &tokens],
+        ["-ub", &tokens],
+        ["-t", &threads],
+        ["-tb", &threads],
+        // Every input is different, so remembering answers to earlier ones only costs memory.
+        ["-cram", "0"],
+    ]
+    .concat()
+    .into_iter()
+    .map(str::to_owned)
+    .collect();
+    if load == Load::Full {
+        args.extend(["--mmproj".to_owned(), picture_model.to_string_lossy().into_owned()]);
+        args.extend(["--image-min-tokens", "1", "--image-max-tokens", "1024"].map(str::to_owned));
+    }
+    args
+}
+
+fn start(locations: &Locations, device: Device, pinned: Option<&str>, load: Load) -> Result<Running, Start> {
     let port = TcpListener::bind(("127.0.0.1", 0))
         .and_then(|listener| listener.local_addr())
         .map_err(|e| Error(format!("no free port for the embedding server: {e}")))?
@@ -709,20 +825,14 @@ fn start(locations: &Locations, device: Device, pinned: Option<&str>) -> Result<
         File::create(&locations.log).map_err(|e| Error(format!("can't write {}: {e}", locations.log.display())))?;
     let log_for_errors = log.try_clone().map_err(|e| Error(e.to_string()))?;
 
-    let threads = server_threads().to_string();
     let mut command = Command::new(locations.server());
     command
         .current_dir(&locations.runtime)
         .args(["-m"])
         .arg(locations.models.join(TEXT_MODEL))
-        .arg("--mmproj")
-        .arg(locations.models.join(PICTURE_MODEL))
         .args(["--embedding", "--pooling", "mean"])
         .args(device_args(device, pinned))
-        .args(["-np", &SLOTS.to_string(), "-c", &(SLOTS * TOKENS_PER_SLOT).to_string()])
-        .args(["-b", &TOKENS_PER_SLOT.to_string(), "-ub", &TOKENS_PER_SLOT.to_string()])
-        .args(["--image-min-tokens", "1", "--image-max-tokens", "1024"])
-        .args(["-t", &threads, "-tb", &threads])
+        .args(load_args(load, &locations.models.join(PICTURE_MODEL)))
         .args(["--host", "127.0.0.1", "--port", &port.to_string()])
         .env("LLAMA_API_KEY", &key)
         .args(["--no-webui", "-lv", "2"])
@@ -769,6 +879,7 @@ fn start(locations: &Locations, device: Device, pinned: Option<&str>) -> Result<
             key,
             generation: 0,
         },
+        load,
     };
 
     let probe: ureq::Agent = ureq::Agent::config_builder()
@@ -843,10 +954,7 @@ fn tail_of(path: &Path) -> String {
 mod tests {
     use std::{
         io::{BufRead, BufReader, Write},
-        sync::{
-            Arc,
-            atomic::{AtomicUsize, Ordering},
-        },
+        sync::{Arc, atomic::Ordering},
     };
 
     use super::*;
@@ -991,6 +1099,31 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_search_loads_only_the_text_half() {
+        let model = Path::new("pictures.gguf");
+        for (load, pictures) in [(Load::Query, false), (Load::Text, false), (Load::Full, true)] {
+            let args = load_args(load, model);
+            assert_eq!(args.iter().any(|arg| arg == "--mmproj"), pictures, "{load:?}");
+        }
+        let (words, picture) = (text("words"), Prepared::Image(Vec::new()));
+        assert_eq!(Load::needed_for(&[&words, &words]), Load::Text);
+        assert_eq!(Load::needed_for(&[&words, &picture]), Load::Full);
+        assert!(Load::Query < Load::Text && Load::Text < Load::Full);
+    }
+
+    #[test]
+    fn an_unused_model_is_put_away() {
+        let server = server_at(fake_server(Arc::new(AtomicUsize::new(0))));
+        server.put_away_unused(false);
+        assert!(lock(&server.running).is_some(), "it was only just used");
+        *lock(&server.used) = Instant::now() - INDEXING_KEPT - Duration::from_secs(1);
+        server.put_away_unused(true);
+        assert!(lock(&server.running).is_some(), "it is in use");
+        server.put_away_unused(false);
+        assert!(lock(&server.running).is_none());
+    }
+
     fn server_at(connection: Connection) -> LlamaServer {
         let server = LlamaServer::new(Locations {
             runtime: PathBuf::new(),
@@ -1000,6 +1133,7 @@ mod tests {
         *lock(&server.running) = Some(Running {
             child: None,
             connection,
+            load: Load::Full,
         });
         server
     }

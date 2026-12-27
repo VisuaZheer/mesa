@@ -52,6 +52,7 @@ impl Role {
 const STARTING: Duration = Duration::from_secs(20);
 const TICK: Duration = Duration::from_millis(100);
 const LOOK_EVERY: Duration = Duration::from_millis(500);
+const KEPT: Duration = Duration::from_secs(20);
 const MOST_REMEMBERED: usize = 1000;
 const STOPPED: &str = "reading it was stopped";
 const BROKE_BEFORE: &str = "reading it stopped Mesa's file reader before";
@@ -92,16 +93,10 @@ pub fn previews() -> &'static Reader {
     &PREVIEWS
 }
 
-pub fn start() {
-    let started = thread::Builder::new().name("reader-start".into()).spawn(|| {
-        for reader in [indexing(), previews()] {
-            if let Err(e) = reader.current() {
-                eprintln!("Mesa: {e}");
-            }
-        }
-    });
-    if let Err(e) = started {
-        eprintln!("Mesa: can't start the file readers yet: {e}");
+/// The file readers start when there is a file to read, and stop when there hasn't been one for a while.
+pub fn put_away_unused() {
+    for reader in [indexing(), previews()] {
+        reader.put_away_if_unused(KEPT);
     }
 }
 
@@ -303,6 +298,17 @@ impl Reader {
         })
     }
 
+    fn put_away_if_unused(&self, kept: Duration) {
+        let turns = lock(&self.gate.turns);
+        let unused = turns.together == 0
+            && !turns.alone
+            && turns.waiting_alone == 0
+            && turns.last.is_none_or(|last| last.elapsed() > kept);
+        if unused && let Some(process) = lock(&self.process).take() {
+            process.end(Ending::Crashed);
+        }
+    }
+
     fn id(&self) -> u64 {
         self.next_id.fetch_add(1, Ordering::Relaxed)
     }
@@ -354,6 +360,7 @@ struct Turns {
     together: usize,
     waiting_alone: usize,
     alone: bool,
+    last: Option<Instant>,
 }
 
 struct Gate {
@@ -373,6 +380,7 @@ impl Gate {
                 together: 0,
                 waiting_alone: 0,
                 alone: false,
+                last: None,
             }),
             changed: Condvar::new(),
         }
@@ -413,6 +421,7 @@ impl Drop for Turn<'_> {
         } else {
             turns.together -= 1;
         }
+        turns.last = Some(Instant::now());
         self.gate.changed.notify_all();
     }
 }
