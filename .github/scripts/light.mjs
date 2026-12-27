@@ -149,7 +149,7 @@ function versionBase(version) {
 function releaseNotes(version, repository) {
   const tag = 'v' + versionBase(version);
   return 'Based on official Mesa ' + tag + '. [Read the upstream changes](https://github.com/' + upstream
-    + '/releases/tag/' + tag + ').\n\nIncludes [seek, the command-line file search tool](https://github.com/'
+    + '/releases/tag/' + tag + ').\n\nIncludes [seek, which lets AI agents find files through Mesa](https://github.com/'
     + repository + '/blob/v' + version + '/docs/seek.md).\n\nThe Windows installer is not code-signed.';
 }
 

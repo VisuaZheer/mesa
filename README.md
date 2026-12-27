@@ -1,6 +1,6 @@
 > **Mesa Light** is an unofficial Windows-focused fork of Mesa.
 > It uses less memory in the background and waits for the PC to be idle before indexing automatically.
-> See [LIGHT.md](LIGHT.md) for downloads and measurements, or the [seek guide](docs/seek.md) for terminal search.
+> See [LIGHT.md](LIGHT.md) for downloads and measurements, or the [seek guide](docs/seek.md) to let AI agents search your files through Mesa.
 
 <p align="center">
   <img src="app/src-tauri/icons/mesa.svg" alt="" width="96">
