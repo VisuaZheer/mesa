@@ -1,0 +1,9 @@
+{
+  "plugins": {
+    "updater": {
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDEzRTg0RkE5NjJDOTVEOTAKUldTUVhjbGlxVS9vRStXVmdqbGZ3QmMzQmlqd2g5YU1qQ2NJWnVTdWhZQlJrN3VJWVZFM3dwQUEK",
+      "endpoints": ["https://github.com/VisuaZheer/mesa/releases/latest/download/latest.json"],
+      "requireSignedVersion": true
+    }
+  }
+}

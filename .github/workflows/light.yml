@@ -1,0 +1,218 @@
+name: Mesa Light
+
+on:
+  schedule:
+    # GitHub disables schedules in public repos after 60 days without activity.
+    - cron: '41 4 * * *'
+  workflow_dispatch:
+    inputs:
+      force:
+        description: Build another Light release of the current upstream base
+        type: boolean
+        default: false
+
+permissions: {}
+
+concurrency:
+  group: mesa-light
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  sync:
+    if: github.repository != 'biantsh/mesa' && github.event.repository.fork && github.ref == 'refs/heads/light'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    outputs:
+      commit: ${{ steps.sync.outputs.commit }}
+      version: ${{ steps.sync.outputs.version }}
+      conflicts: ${{ steps.sync.outputs.conflicts }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: light
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+      - id: sync
+        env:
+          GH_TOKEN: ${{ github.token }}
+          LIGHT_FORCE: ${{ inputs.force }}
+        run: node .github/scripts/light.mjs sync "$RUNNER_TEMP/light.bundle"
+      - if: steps.sync.outputs.commit != ''
+        uses: actions/upload-artifact@v7
+        with:
+          name: light-source
+          path: ${{ runner.temp }}/light.bundle
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 7
+      - if: steps.sync.outputs.conflicts != ''
+        run: exit 1
+
+  mirror:
+    if: github.repository != 'biantsh/mesa' && github.event.repository.fork && github.ref == 'refs/heads/light'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    # The runner token may be refused when upstream changes a workflow.
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          # A deploy key may push merges that carry upstream workflow changes; the runner token may not.
+          ssh-key: ${{ secrets.LIGHT_PUSH_KEY }}
+      - name: Fast-forward the fork's main branch
+        run: |
+          git fetch --no-tags https://github.com/biantsh/mesa.git refs/heads/main:refs/mesa/upstream-main
+          git push origin refs/mesa/upstream-main:refs/heads/main
+
+  report-conflict:
+    needs: sync
+    if: ${{ !cancelled() && needs.sync.outputs.conflicts != '' }}
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          LIGHT_CONFLICTS: ${{ needs.sync.outputs.conflicts }}
+        run: node .github/scripts/light.mjs issue
+
+  build:
+    needs: sync
+    if: needs.sync.outputs.commit != ''
+    runs-on: windows-2025
+    timeout-minutes: 120
+    permissions:
+      contents: read
+    env:
+      CARGO_TERM_COLOR: always
+      LIGHT_COMMIT: ${{ needs.sync.outputs.commit }}
+      LIGHT_VERSION: ${{ needs.sync.outputs.version }}
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: light-source
+          path: ${{ runner.temp }}/light-source
+      - name: Check out the exact bundled commit
+        run: |
+          git init .
+          git fetch --no-tags "$RUNNER_TEMP/light-source/light.bundle" refs/heads/light-build:refs/heads/light-build
+          test "$(git rev-parse refs/heads/light-build)" = "$LIGHT_COMMIT"
+          git checkout --detach refs/heads/light-build
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: app/package-lock.json
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: app/src-tauri
+      - uses: jakoch/install-vulkan-sdk-action@v1
+        with:
+          vulkan_version: 1.4.363.1
+          cache: true
+      - name: Restore llama.cpp
+        id: runtime
+        uses: actions/cache/restore@v6
+        with:
+          path: app/src-tauri/runtime/llama
+          key: runtime-windows-${{ hashFiles('app/scripts/build-llama.mjs') }}
+      - run: npm ci
+        working-directory: app
+      - run: npm run build:runtime
+        working-directory: app
+      - if: steps.runtime.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: app/src-tauri/runtime/llama
+          key: ${{ steps.runtime.outputs.cache-primary-key }}
+      - run: npm run build
+        working-directory: app
+      - run: npm run test --if-present
+        working-directory: app
+      - run: cargo test --locked
+        working-directory: app/src-tauri
+
+      - name: Generate the Light Tauri config
+        run: node .github/scripts/light.mjs config "$RUNNER_TEMP/light-ci.conf.json"
+      - name: Build the installer and sign the updater artifact
+        working-directory: app
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: |
+          if [[ -z $TAURI_SIGNING_PRIVATE_KEY ]]; then
+            echo "::error::Set TAURI_SIGNING_PRIVATE_KEY to sign the updater artifact."
+            exit 1
+          fi
+          rm -rf src-tauri/target/llama-build src-tauri/target/release/bundle
+          npx tauri build --config "$RUNNER_TEMP/light-ci.conf.json"
+
+      - name: Collect the installer, portable zip and updater manifest
+        run: |
+          mkdir out
+          cp app/src-tauri/target/release/bundle/nsis/*-setup.exe{,.sig} out/
+          mkdir -p portable/Mesa
+          cp app/src-tauri/target/release/mesa-app.exe app/src-tauri/runtime/ocr/*.dll portable/Mesa/
+          cp -r app/src-tauri/runtime/llama portable/Mesa/llama
+          touch portable/Mesa/portable
+          (cd portable && 7z a -tzip "../out/Mesa_${LIGHT_VERSION}_x64_portable.zip" Mesa)
+          node .github/scripts/light.mjs manifest out
+          rm out/*.sig
+      - uses: actions/upload-artifact@v7
+        with:
+          name: light-windows
+          path: out/
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 7
+
+  publish:
+    needs: [sync, build]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    env:
+      LIGHT_COMMIT: ${{ needs.sync.outputs.commit }}
+      LIGHT_VERSION: ${{ needs.sync.outputs.version }}
+    steps:
+      # Run only the workflow revision's release code with write permission.
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          # A deploy key may push merges that carry upstream workflow changes; the runner token may not.
+          ssh-key: ${{ secrets.LIGHT_PUSH_KEY }}
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+      - uses: actions/download-artifact@v8
+        with:
+          name: light-source
+          path: ${{ runner.temp }}/light-source
+      - uses: actions/download-artifact@v8
+        with:
+          name: light-windows
+          path: ${{ runner.temp }}/light-windows
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: node .github/scripts/light.mjs publish "$RUNNER_TEMP/light-source/light.bundle" "$RUNNER_TEMP/light-windows"
