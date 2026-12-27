@@ -220,6 +220,7 @@ pub fn search(
         from_ms: filter.from,
         to_ms: filter.to,
         code,
+        ..Filter::default()
     };
     Ok(index
         .search_for(window.label(), &query, &to_paths(files.unwrap_or_default()), filter)?

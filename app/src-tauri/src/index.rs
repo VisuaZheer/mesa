@@ -28,6 +28,7 @@ use crate::{
 };
 
 pub const SEARCH_RESULTS: usize = 24;
+const SEEK_WINDOW: &str = "\0seek";
 
 struct Ranking {
     id: u64,
@@ -39,6 +40,7 @@ struct Ranking {
     at: HashMap<i64, u64>,
     next: Mutex<usize>,
     copied: Mutex<HashSet<i64>>,
+    read_source: bool,
 }
 
 impl Ranking {
@@ -885,7 +887,26 @@ impl Index {
     }
 
     pub fn search_for(&self, window: &str, text: &str, files: &[PathBuf], filter: Filter) -> Result<Page, String> {
-        self.search_where(window, text, files, filter, browse::is_file_like)
+        self.search_where(window, text, files, filter, None, browse::is_file_like)
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn seek_store(&self) -> MutexGuard<'_, Store> {
+        lock(&self.shared.store)
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn seek_start(
+        &self, text: &str, filter: Filter, example: Option<crate::vectors::Record>,
+    ) -> Result<(Page, usize), String> {
+        let page = self.search_where(SEEK_WINDOW, text, &[], filter, example, browse::is_file_like)?;
+        let close = lock(&self.latest_search).get(SEEK_WINDOW).map_or(0, |ranking| ranking.close);
+        Ok((page, close))
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn seek_end(&self) {
+        lock(&self.latest_search).remove(SEEK_WINDOW);
     }
 
     pub fn prepare_example(&self, path: &Path) -> Result<(), String> {
@@ -933,9 +954,14 @@ impl Index {
         text: &str,
         files: &[PathBuf],
         filter: Filter,
+        example: Option<crate::vectors::Record>,
         exists: impl Fn(&Path) -> bool,
     ) -> Result<Page, String> {
-        let query = self.query_vector(text, files)?;
+        let query = match (self.query_vector(text, files)?, example) {
+            (Some(text), Some(example)) => crate::vectors::blend(&[(text, 1.0), (example, 1.0)]),
+            (text, example) => text.or(example),
+        };
+        let read_source = window != SEEK_WINDOW;
         let mut by_words = HashMap::new();
         let ranked = if let Some(query) = query {
             let mut store = lock(&self.shared.store);
@@ -978,7 +1004,7 @@ impl Index {
                 }
             }
             let mut ranked = store.rank(&query, filter, &margins)?;
-            if !files.is_empty() || text.contains('.') {
+            if read_source && (!files.is_empty() || text.contains('.')) {
                 let read: Vec<(PathBuf, Option<String>)> = files
                     .iter()
                     .map(|file| {
@@ -1020,6 +1046,7 @@ impl Index {
             at: ranked.at,
             next: Mutex::new(0),
             copied: Mutex::default(),
+            read_source,
         });
         lock(&self.latest_search).insert(window.to_owned(), ranking.clone());
         if ranking.close == 0 {
@@ -1074,7 +1101,7 @@ impl Index {
                     continue;
                 }
                 let file = hit.file;
-                if hit.category == browse::Category::Code {
+                if ranking.read_source && hit.category == browse::Category::Code {
                     if lock(&ranking.copied).contains(&file) {
                         continue;
                     }
@@ -2115,7 +2142,14 @@ mod tests {
         f.settle();
 
         let everything = Filter::default();
-        let pages = every_page(&f.index, f.index.search("a dog on a beach", everything).unwrap());
+        let first = f.index.search("a dog on a beach", everything).unwrap();
+        #[cfg(windows)]
+        {
+            let (seek_page, _) = f.index.seek_start("something else", everything, None).unwrap();
+            f.index.seek_end();
+            assert!(f.index.search_more(seek_page.id).is_err());
+        }
+        let pages = every_page(&f.index, first);
         assert_well_paged(&pages);
         let hits: Vec<_> = pages.iter().flat_map(|page| page.hits.iter()).collect();
         assert_eq!(hits.len(), SEARCH_RESULTS + 10 + 4);

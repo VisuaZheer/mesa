@@ -12,6 +12,8 @@ mod code_scope;
 mod commands;
 mod crawl;
 mod document_preview;
+#[cfg(windows)]
+mod seek;
 mod editor;
 mod embed;
 mod epub_read;
@@ -179,12 +181,18 @@ fn main() {
     let mut context = tauri::generate_context!();
     #[cfg(target_os = "linux")]
     xdg::set_up_gstreamer(&context.config().identifier);
-    let data_dir = startup::data_dir(&context.config().identifier);
-    if startup::is_portable()
-        && let Some(dir) = &data_dir
-    {
-        context.config_mut().app.app_directories_override =
-            Some(tauri::utils::config::AppDirectoriesOverride::Root(dir.clone()));
+    let notification_id = context.config().identifier.clone();
+    let data_dir = startup::data_dir(&notification_id);
+    #[cfg(windows)]
+    if let Some(dir) = startup::chosen_data_dir() {
+        use std::hash::{DefaultHasher, Hash, Hasher};
+        // The Tauri handoff and Mesa's file lock must both be scoped to this copy's data.
+        let absolute = std::path::absolute(&dir).unwrap_or_else(|_| dir.clone());
+        let mut hasher = DefaultHasher::new();
+        examples::path_key(&absolute).hash(&mut hasher);
+        let config = context.config_mut();
+        config.identifier.push_str(&format!(".data-{:016x}", hasher.finish()));
+        config.app.app_directories_override = Some(tauri::utils::config::AppDirectoriesOverride::Root(absolute));
     }
     let claim = match data_dir.as_deref() {
         None => Some(instance::Claim::default()),
@@ -278,7 +286,7 @@ fn main() {
             app.manage(shown_folder::ShownFolder::default());
             app.manage(shown_listing::ShownListing::default());
             app.manage(folder_counts::FolderCounts::default());
-            surface::start(app.handle().clone(), dir.clone());
+            surface::start(app.handle().clone(), dir.clone(), notification_id.clone());
             startup::at_start(app.handle(), &settings);
             let search_key = hotkey::Hotkey::new(app.handle(), settings.get().search_hotkey.as_deref());
             app.manage(settings);
@@ -292,6 +300,11 @@ fn main() {
             main_window::open_at_start(app)?;
             update::start(app.handle());
             app.resources_table().add(claim.ready(app.handle(), &dir));
+            #[cfg(windows)]
+            match seek::Server::start(app.handle().clone(), &dir, kept_previews.clone()) {
+                Ok(server) => { app.manage(server); }
+                Err(error) => eprintln!("Mesa: seek could not start: {error}"),
+            }
             Ok(())
         })
         .manage(managed_previews)
@@ -384,6 +397,10 @@ fn main() {
                 ..
             } => main_window::destroyed(app, &label),
             tauri::RunEvent::Exit => {
+                #[cfg(windows)]
+                if let Some(server) = app.try_state::<seek::Server>() {
+                    server.close();
+                }
                 if let Some(index) = app.try_state::<index::Index>() {
                     index.shut_down();
                 }

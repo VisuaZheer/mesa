@@ -45,7 +45,7 @@ pub fn serve(role: Role) -> ! {
             std::process::exit(0);
         };
         match ToHelper::decode(&frame) {
-            Some(ToHelper::Start(id, job)) => start(id, job, &output, &running),
+            Some(ToHelper::Start(id, job)) => start(role, id, job, &output, &running),
             Some(ToHelper::Answer(id, more)) => {
                 if let Some(job) = lock(&running).get(&id) {
                     let _ = job.answers.send(more);
@@ -62,7 +62,7 @@ pub fn serve(role: Role) -> ! {
     }
 }
 
-fn start(id: u64, job: Job, output: &Arc<Mutex<File>>, running: &Arc<Mutex<HashMap<u64, Running>>>) {
+fn start(role: Role, id: u64, job: Job, output: &Arc<Mutex<File>>, running: &Arc<Mutex<HashMap<u64, Running>>>) {
     let (answers, answered) = channel();
     let cancelled = Arc::new(AtomicBool::new(false));
     lock(running).insert(
@@ -74,7 +74,13 @@ fn start(id: u64, job: Job, output: &Arc<Mutex<File>>, running: &Arc<Mutex<HashM
     );
     let (output, running) = (Arc::clone(output), Arc::clone(running));
     let started = thread::Builder::new().name(format!("read-{id}")).spawn(move || {
-        crate::power::below_the_page();
+        #[cfg(windows)]
+        let normal_priority = role == Role::Sheet;
+        #[cfg(not(windows))]
+        let normal_priority = { let _ = role; false };
+        if !normal_priority {
+            crate::power::below_the_page();
+        }
         let ask = |call: Call| {
             if cancelled.load(Ordering::SeqCst) || send(&output, &FromHelper::Call(id, call)).is_err() {
                 return false;
@@ -148,6 +154,10 @@ pub fn execute(job: Job, call: &dyn Fn(Call) -> bool) -> Reply {
         Job::Render { path, size } => Reply::Bytes(guarded(|| crate::thumbnail::render(&path, size))),
         Job::RenderPage { path, size, page } => {
             Reply::Bytes(guarded(|| crate::document_preview::render_page(&path, size, page)))
+        }
+        #[cfg(windows)]
+        Job::SheetTile { path, size, ms, page, cover } => {
+            Reply::Bytes(guarded(|| crate::thumbnail::render_for_sheet(&path, size, ms, page, cover)))
         }
         Job::Paging { path } => Reply::Paging(
             guarded(|| crate::document_preview::paging(&path)).map(|paging| (paging.pages as u64, paging.note)),

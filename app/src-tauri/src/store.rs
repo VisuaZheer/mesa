@@ -188,6 +188,10 @@ pub struct Filter {
     pub from_ms: Option<i64>,
     pub to_ms: Option<i64>,
     pub code: CodeFilter,
+    pub visual: bool,
+    pub folder: Option<i64>,
+    pub hide_programs: bool,
+    pub except: Option<i64>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -1152,6 +1156,77 @@ impl Store {
         })
     }
 
+    #[cfg(windows)]
+    pub fn seek_example(&mut self, path: &Path) -> Result<Option<(i64, Category, Record)>> {
+        let Some((folder, name)) = path.parent().zip(path.file_name()) else { return Ok(None) };
+        let Some(dir) = find_dir(&self.conn, folder)? else { return Ok(None) };
+        let row: Option<(i64, i64)> = self.conn.query_row(
+            "SELECT id, category FROM files WHERE dir_id = ? AND name = ? COLLATE NOCASE",
+            params![dir, name.to_string_lossy()],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        ).optional()?;
+        let Some((id, category)) = row else { return Ok(None) };
+        let Some(category) = category_from_code(category) else { return Ok(None) };
+        let slots = self.conn.prepare_cached(
+            "SELECT slot FROM embeddings WHERE config_id = ? AND file_id = ? ORDER BY slot",
+        )?.query_map(params![CONFIG_ID, id], |r| Ok(r.get::<_, i64>(0)? as u64))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let mut records = Vec::new();
+        self.vectors.read_each(&slots, &mut |_, record| records.push((*record, 1.0)))?;
+        Ok(crate::vectors::blend(&records).map(|record| (id, category, record)))
+    }
+
+    #[cfg(windows)]
+    pub fn seek_record(&mut self, hit: &Hit) -> Result<Option<Record>> {
+        let slot: Option<i64> = self.conn.prepare_cached(
+            "SELECT slot FROM embeddings WHERE config_id = ? AND file_id = ? AND locator = ? LIMIT 1",
+        )?.query_row(params![CONFIG_ID, hit.file, hit.why.at.unwrap_or(0) as i64], |r| r.get(0)).optional()?;
+        let Some(slot) = slot else { return Ok(None) };
+        let mut record = None;
+        self.vectors.read_each(&[slot as u64], &mut |_, value| record = Some(*value))?;
+        Ok(record)
+    }
+
+    #[cfg(windows)]
+    pub fn seek_names(&self, text: &str, filter: Filter) -> Result<Vec<(i64, f32)>> {
+        let mut values = Vec::new();
+        let passes = filter_condition(filter, &mut values);
+        let terms = text.split_whitespace().map(|term| {
+            values.push(Value::from(term.to_owned()));
+            if crate::words::terms(term).is_empty() {
+                "instr(lower(f.name), lower(?)) > 0"
+            } else {
+                "instr(mesa_fold(f.name), trim(mesa_fold(?))) > 0"
+            }
+        }).collect::<Vec<_>>();
+        let terms = if terms.is_empty() { "1".into() } else { terms.join(" AND ") };
+        values.extend([Value::from(text.to_owned()), Value::from(text.to_owned())]);
+        let sql = format!("SELECT f.id FROM files f WHERE {passes} AND {terms}
+            ORDER BY (mesa_fold(f.name) = mesa_fold(?)) DESC,
+            instr(mesa_fold(f.name), trim(mesa_fold(?))) = 2 DESC, f.modified_ms DESC, f.id");
+        let mut statement = self.conn.prepare(&sql)?;
+        Ok(statement.query_map(params_from_iter(values), |r| Ok((r.get(0)?, 0.0)))?
+            .collect::<rusqlite::Result<_>>()?)
+    }
+
+    #[cfg(windows)]
+    pub fn seek_folders(&self, text: &str, folder: Option<i64>) -> Result<Vec<PathBuf>> {
+        let mut values = vec![Value::from(text.to_owned())];
+        let under = if let Some(folder) = folder {
+            values.extend([folder.into(), folder.into()]);
+            format!("AND d.id != ? AND d.id IN ({BELOW_FROM_ONE})")
+        } else {
+            String::new()
+        };
+        values.push(text.to_owned().into());
+        let sql = format!("SELECT d.id FROM dirs d WHERE d.id != 0
+            AND instr(mesa_fold(d.name), trim(mesa_fold(?))) > 0 {under}
+            ORDER BY (mesa_fold(d.name) = mesa_fold(?)) DESC, length(d.name), d.id");
+        let mut statement = self.conn.prepare(&sql)?;
+        let ids = statement.query_map(params_from_iter(values), |r| r.get::<_, i64>(0))?;
+        ids.map(|id| dir_path(&self.conn, id?)).collect()
+    }
+
     pub fn newest(&self, filter: Filter) -> Result<Vec<(i64, f32)>> {
         let mut sql = String::from("SELECT f.id FROM files f WHERE 1 = 1");
         let mut values: Vec<Value> = Vec::new();
@@ -1453,6 +1528,21 @@ fn filter_condition(filter: Filter, values: &mut Vec<Value>) -> String {
         parts.push("f.modified_ms < ?".into());
         values.push(to.into());
     }
+    if filter.visual {
+        parts.push("f.category IN (?, ?)".into());
+        values.extend([category_code(Category::Image).into(), category_code(Category::Video).into()]);
+    }
+    if let Some(folder) = filter.folder {
+        parts.push(format!("f.dir_id IN ({BELOW_FROM_ONE})"));
+        values.push(folder.into());
+    }
+    if filter.hide_programs {
+        parts.push(format!("f.dir_id NOT IN ({})", program_dirs(filter.folder, values)));
+    }
+    if let Some(except) = filter.except {
+        parts.push("f.id != ?".into());
+        values.push(except.into());
+    }
     let code = filter.code;
     if !code.is_none() {
         parts.push("f.category = ?".into());
@@ -1498,6 +1588,30 @@ fn filter_condition(filter: Filter, values: &mut Vec<Value>) -> String {
     } else {
         parts.join(" AND ")
     }
+}
+
+#[cfg(windows)]
+fn program_dirs(inside: Option<i64>, values: &mut Vec<Value>) -> String {
+    let names = crate::seek::wire::PROGRAM_FOLDERS;
+    let marks = vec!["?"; names.len()].join(", ");
+    values.extend(names.iter().map(|name| Value::from((*name).to_owned())));
+    let inside = match inside {
+        Some(folder) => {
+            values.extend([folder.into(), folder.into()]);
+            format!("AND id != ? AND id IN ({BELOW_FROM_ONE})")
+        }
+        None => String::new(),
+    };
+    format!("WITH RECURSIVE hidden(id) AS (
+        SELECT id FROM dirs WHERE (lower(name) IN ({marks}) OR name GLOB '.*') {inside}
+        UNION SELECT d.id FROM dirs d JOIN hidden h ON d.parent_id = h.id
+        WHERE d.id != d.parent_id
+    ) SELECT id FROM hidden")
+}
+
+#[cfg(not(windows))]
+fn program_dirs(_inside: Option<i64>, _values: &mut Vec<Value>) -> String {
+    "SELECT id FROM dirs WHERE 0".into()
 }
 
 const BELOW_FROM_ONE: &str = "WITH RECURSIVE below(id) AS (SELECT ? UNION ALL SELECT d.id FROM dirs d JOIN below ON d.parent_id = below.id WHERE d.id != d.parent_id) SELECT id FROM below";
@@ -2415,6 +2529,10 @@ mod tests {
         from_ms: None,
         to_ms: None,
         code: CodeFilter::NONE,
+        visual: false,
+        folder: None,
+        hide_programs: false,
+        except: None,
     };
 
     fn top(store: &mut Store, query: &Record, filter: Filter, limit: usize) -> Result<Vec<Hit>> {

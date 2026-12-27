@@ -145,6 +145,34 @@ impl PreviewServer {
         Self { shared }
     }
 
+    #[cfg(windows)]
+    pub(crate) fn cached_for_seek(&self, path: &Path) -> Option<Vec<u8>> {
+        let path = path.to_str()?;
+        let stamp = modified(path)?;
+        for cache in [&self.shared.caches.wholes, &self.shared.caches.tiles, &self.shared.caches.large] {
+            let cache = cache.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some((bytes, _)) = cache.entries.iter()
+                .find_map(|((name, changed, _), value)| (name == path && *changed == Some(stamp)).then_some(value))
+            {
+                return Some(bytes.clone());
+            }
+        }
+        let disk = self.shared.disk.get()?;
+        // Folder grid and list tiles at common Windows display scales.
+        let fit = if crate::browse::category_of(path) == Some(crate::browse::Category::Document) {
+            Fit::Contain
+        } else {
+            Fit::Cover
+        };
+        for (width, height) in [(152, 88), (114, 66), (95, 55), (76, 44), (52, 52), (39, 39), (33, 33), (26, 26)] {
+            let key = (path.to_owned(), Some(stamp), Shape::Box { width, height, fit });
+            if let Ok(bytes) = fs::read(disk.file_of(&key)) {
+                return Some(bytes);
+            }
+        }
+        None
+    }
+
     pub fn keep_on_disk_in(&self, dir: PathBuf) {
         let _ = self.shared.disk.set(Disk::open(dir, DISK_BYTES));
     }
@@ -720,6 +748,55 @@ pub fn render(path: &str, size: u32) -> Option<Vec<u8>> {
     crate::document_preview::render_before_system(path, size)
         .or_else(|| system_preview(path, size))
         .or_else(|| crate::document_preview::render_after_system(path, size))
+}
+
+#[cfg(windows)]
+pub(crate) fn render_for_sheet(
+    path: &str, size: u32, ms: Option<u64>, page: Option<u32>, cover: bool,
+) -> Option<Vec<u8>> {
+    if cover {
+        return system_preview(path, size);
+    }
+    let file = Path::new(path);
+    let page = page.filter(|&page| page > 1);
+    if crate::cloud::is_cloud_only_path(file) {
+        return if ms.is_none() && page.is_none() { cloud_preview(path, size) } else { None };
+    }
+    let kind = crate::browse::category_of(path);
+    let video = || {
+        let bitmap = crate::embed::video_bitmap_at(file, ms.unwrap_or_default())?;
+        let image = image::load_from_memory_with_format(&bitmap, image::ImageFormat::Bmp).ok()?;
+        encode_sheet_tile(image, size)
+    };
+    if kind == Some(crate::browse::Category::Video) {
+        // A generic shell thumbnail can show a different moment.
+        return if ms.is_some() { video() } else { render(path, size).or_else(video) };
+    }
+    if let Some(page) = page {
+        return crate::document_preview::render_page(path, size, page);
+    }
+    render(path, size).or_else(|| {
+        if kind != Some(crate::browse::Category::Image) {
+            return None;
+        }
+        let raw = file.extension().and_then(|ext| ext.to_str())
+            .is_some_and(|ext| crate::embed::RAW_EXTENSIONS.contains(&ext.to_ascii_lowercase().as_str()));
+        let (bytes, width, height) = if raw {
+            crate::embed::raw_photo(file)
+        } else {
+            crate::embed::decode_still(file).or_else(|_| crate::embed::decode_system_still(file))
+        }.ok()?;
+        let picture = image::RgbImage::from_raw(width, height, bytes)?;
+        encode_sheet_tile(image::DynamicImage::ImageRgb8(picture), size)
+    })
+}
+
+#[cfg(windows)]
+fn encode_sheet_tile(picture: image::DynamicImage, size: u32) -> Option<Vec<u8>> {
+    let picture = picture.thumbnail(size, size);
+    let mut bytes = Vec::new();
+    image::codecs::jpeg::JpegEncoder::new_with_quality(&mut bytes, 90).encode_image(&picture).ok()?;
+    Some(bytes)
 }
 
 fn cloud_preview(path: &str, size: u32) -> Option<Vec<u8>> {

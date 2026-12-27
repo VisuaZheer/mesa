@@ -30,6 +30,8 @@ use wire::{Call, FromHelper, Job, Reply, ToHelper};
 pub enum Role {
     Indexing,
     Previews,
+    #[cfg(windows)]
+    Sheet,
 }
 
 impl Role {
@@ -37,10 +39,16 @@ impl Role {
         match self {
             Role::Indexing => "indexing",
             Role::Previews => "previews",
+            #[cfg(windows)]
+            Role::Sheet => "sheet",
         }
     }
 
     fn named(name: &str) -> Self {
+        #[cfg(windows)]
+        if name == Role::Sheet.name() {
+            return Role::Sheet;
+        }
         if name == Role::Previews.name() {
             Role::Previews
         } else {
@@ -363,6 +371,48 @@ struct Turns {
     last: Option<Instant>,
 }
 
+/// A temporary preview helper shared by the workers drawing one contact sheet.
+#[cfg(windows)]
+pub struct SheetReader {
+    process: Arc<Process>,
+    next_id: AtomicU64,
+    deadline: Instant,
+}
+
+#[cfg(windows)]
+impl SheetReader {
+    pub fn open(deadline: Instant) -> Option<Self> {
+        let wait = deadline.checked_duration_since(Instant::now())?;
+        let process = Process::spawn_waiting(Role::Sheet, wait, wait).ok()?;
+        Some(Self { process, next_id: AtomicU64::new(1), deadline })
+    }
+
+    pub fn alive(&self) -> bool {
+        self.process.alive()
+    }
+
+    pub fn tile(&self, item: &crate::seek::wire::SheetItem, size: u32, cover: bool, cancelled: &dyn Fn() -> bool) -> Option<Vec<u8>> {
+        if cancelled() || Instant::now() >= self.deadline {
+            return None;
+        }
+        let path = item.path.to_str()?.to_owned();
+        let page = item.page.and_then(|page| u32::try_from(page).ok());
+        let job = Job::SheetTile { path, size, ms: item.ms, page, cover };
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        match self.process.attempt(id, &job, &mut |_| false, &|| cancelled() || Instant::now() >= self.deadline).ok()? {
+            Reply::Bytes(bytes) => bytes,
+            _ => None,
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for SheetReader {
+    fn drop(&mut self) {
+        self.process.end(Ending::Crashed);
+    }
+}
+
 struct Gate {
     turns: Mutex<Turns>,
     changed: Condvar,
@@ -456,6 +506,10 @@ struct Process {
 
 impl Process {
     fn spawn(role: Role, stall: Duration) -> Result<Arc<Self>, String> {
+        Self::spawn_waiting(role, stall, STARTING)
+    }
+
+    fn spawn_waiting(role: Role, stall: Duration, startup_wait: Duration) -> Result<Arc<Self>, String> {
         let mut command = command(role)?;
         command
             .stdin(Stdio::piped())
@@ -465,7 +519,9 @@ impl Process {
         {
             use std::os::windows::process::CommandExt;
             const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-            command.creation_flags(CREATE_NO_WINDOW);
+            use windows::Win32::System::Threading::NORMAL_PRIORITY_CLASS;
+            let priority = if role == Role::Sheet { NORMAL_PRIORITY_CLASS.0 } else { 0 };
+            command.creation_flags(CREATE_NO_WINDOW | priority);
         }
         let mut child = command
             .spawn()
@@ -488,7 +544,7 @@ impl Process {
         let listener = thread::Builder::new()
             .name(format!("{}-reader", role.name()))
             .spawn(move || listening.listen(output, greeted));
-        if listener.is_err() || greeting.recv_timeout(STARTING) != Ok(true) {
+        if listener.is_err() || greeting.recv_timeout(startup_wait) != Ok(true) {
             process.end(Ending::Crashed);
             return Err("Mesa's file reader didn't start".into());
         }

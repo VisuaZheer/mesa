@@ -146,10 +146,11 @@ function versionBase(version) {
   return match[1];
 }
 
-function releaseNotes(version) {
+function releaseNotes(version, repository) {
   const tag = 'v' + versionBase(version);
   return 'Based on official Mesa ' + tag + '. [Read the upstream changes](https://github.com/' + upstream
-    + '/releases/tag/' + tag + ').\n\nThe Windows installer is not code-signed.';
+    + '/releases/tag/' + tag + ').\n\nIncludes [seek, the command-line file search tool](https://github.com/'
+    + repository + '/blob/v' + version + '/docs/seek.md).\n\nThe Windows installer is not code-signed.';
 }
 
 function generateConfig(path, version) {
@@ -158,7 +159,7 @@ function generateConfig(path, version) {
   if (!config.plugins.updater.pubkey || config.plugins.updater.pubkey === 'LIGHT_PUBKEY') {
     throw new Error('Set the Light updater public key in light.conf.json before building');
   }
-  writeJson(path, { ...config, version, bundle: { createUpdaterArtifacts: true } });
+  writeJson(path, { ...config, version, bundle: { ...config.bundle, createUpdaterArtifacts: true } });
 }
 
 function assetNames(dist, version) {
@@ -172,7 +173,7 @@ function assetNames(dist, version) {
 }
 
 function writeManifest(dist, version, repository) {
-  const notes = releaseNotes(version);
+  const notes = releaseNotes(version, repository);
   const [installer, , manifest] = assetNames(dist, version);
   const signature = readFileSync(join(dist, installer + '.sig'), 'utf8').trim();
   const trustedComment = Buffer.from(signature, 'base64').toString('utf8').split(/\r?\n/)
@@ -193,7 +194,7 @@ function writeManifest(dist, version, repository) {
 }
 
 function publish(bundle, dist, version, commit) {
-  const notes = releaseNotes(version);
+  const notes = releaseNotes(version, env.GITHUB_REPOSITORY);
   const names = assetNames(dist, version);
   if (readJson(join(dist, 'latest.json')).version !== version) throw new Error('Unexpected updater manifest version');
   git(['fetch', '--no-tags', resolve(bundle), buildRef + ':refs/mesa/build']);
@@ -246,6 +247,7 @@ async function selfTest() {
     writeManifest(dist, '0.1.3-light.1', 'VisuaZheer/mesa');
     const manifest = readJson(join(dist, 'latest.json'));
     assert.equal(manifest.version, '0.1.3-light.1');
+    assert.ok(manifest.notes.includes('https://github.com/VisuaZheer/mesa/blob/v0.1.3-light.1/docs/seek.md'));
     assert.deepEqual(Object.keys(manifest.platforms), ['windows-x86_64', 'windows-x86_64-nsis']);
     const update = manifest.platforms['windows-x86_64'];
     assert.equal(update.signature, signature);

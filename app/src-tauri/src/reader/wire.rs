@@ -31,6 +31,8 @@ pub enum Job {
         size: u32,
         page: u32,
     },
+    #[cfg(windows)]
+    SheetTile { path: String, size: u32, ms: Option<u64>, page: Option<u32>, cover: bool },
     Paging {
         path: String,
     },
@@ -52,6 +54,8 @@ impl Job {
             | Job::RenderPage { path, .. }
             | Job::Paging { path }
             | Job::PageTexts { path } => Some(path),
+            #[cfg(windows)]
+            Job::SheetTile { path, .. } => Some(path),
             Job::Ping => None,
             #[cfg(test)]
             Job::Test(trial) => trial.path(),
@@ -246,6 +250,11 @@ impl Job {
             Job::PageTexts { path } => {
                 out.u8(6).str(path);
             }
+            #[cfg(windows)]
+            Job::SheetTile { path, size, ms, page, cover } => {
+                out.u8(9).str(path).u32(*size);
+                out.bool(ms.is_some()).u64(ms.unwrap_or_default()).u32(page.unwrap_or_default()).bool(*cover);
+            }
             Job::Ping => {
                 out.u8(7);
             }
@@ -283,6 +292,14 @@ impl Job {
             5 => Job::Paging { path: input.str()? },
             6 => Job::PageTexts { path: input.str()? },
             7 => Job::Ping,
+            #[cfg(windows)]
+            9 => Job::SheetTile {
+                path: input.str()?,
+                size: input.u32()?,
+                ms: { let timed = input.bool()?; let ms = input.u64()?; timed.then_some(ms) },
+                page: std::num::NonZeroU32::new(input.u32()?).map(|page| page.get()),
+                cover: input.bool()?,
+            },
             #[cfg(test)]
             8 => Job::Test(crate::reader::tests::Trial::from_line(&input.str()?)?),
             _ => return None,

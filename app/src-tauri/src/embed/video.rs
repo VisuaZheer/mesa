@@ -30,7 +30,7 @@ const MOST_SKIPPED: usize = 600;
 const HUNDRED_NANOSECONDS: f64 = 10_000_000.0;
 
 pub fn frames(path: &Path, emit: &mut dyn FnMut(Unit) -> bool) -> Result<(), String> {
-    with_com(|| read(path, &frame_times, emit))
+    with_com(|| read(path, &frame_times, false, emit))
 }
 
 pub fn frames_at(path: &Path, fractions: &[f64], emit: &mut dyn FnMut(Unit) -> bool) -> Result<(), String> {
@@ -41,7 +41,20 @@ pub fn frames_at(path: &Path, fractions: &[f64], emit: &mut dyn FnMut(Unit) -> b
             vec![0.0]
         }
     };
-    with_com(|| read(path, &times, emit))
+    with_com(|| read(path, &times, false, emit))
+}
+
+pub fn bitmap_at(path: &Path, ms: u64) -> Option<Vec<u8>> {
+    let mut bitmap = None;
+    let at = ms as f64 / 1000.0;
+    let times = |duration: f64| vec![if duration > 0.0 { at.min((duration - 0.04).max(0.0)) } else { at }];
+    with_com(|| read(path, &times, true, &mut |unit| {
+        if let Prepared::Image(bytes) = unit.input {
+            bitmap = Some(bytes);
+        }
+        false
+    })).ok()?;
+    bitmap
 }
 
 fn with_com(read: impl FnOnce() -> Result<(), String>) -> Result<(), String> {
@@ -64,7 +77,9 @@ fn startup() -> Result<(), String> {
         .clone()
 }
 
-fn read(path: &Path, times: &dyn Fn(f64) -> Vec<f64>, emit: &mut dyn FnMut(Unit) -> bool) -> Result<(), String> {
+fn read(
+    path: &Path, times: &dyn Fn(f64) -> Vec<f64>, at_seek_point: bool, emit: &mut dyn FnMut(Unit) -> bool,
+) -> Result<(), String> {
     startup()?;
     unsafe {
         let mut attributes: Option<IMFAttributes> = None;
@@ -78,6 +93,9 @@ fn read(path: &Path, times: &dyn Fn(f64) -> Vec<f64>, emit: &mut dyn FnMut(Unit)
             format!("Windows can't open this video (it plays MP4, MOV and AVI of the usual kinds): {e}")
         })?;
         let stream = MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32;
+        if at_seek_point {
+            let _ = reader.SetStreamSelection(MF_SOURCE_READER_ALL_STREAMS.0 as u32, false);
+        }
         reader
             .SetStreamSelection(stream, true)
             .map_err(|_| "there is no video in it".to_owned())?;
@@ -101,7 +119,7 @@ fn read(path: &Path, times: &dyn Fn(f64) -> Vec<f64>, emit: &mut dyn FnMut(Unit)
 
         let mut sent = 0;
         for seconds in times(duration) {
-            let Some(frame) = frame_at(&reader, stream, seconds)? else {
+            let Some(frame) = frame_at(&reader, stream, seconds, at_seek_point)? else {
                 continue;
             };
             let (rgb, width, height) = upright(frame, rotation);
@@ -304,7 +322,9 @@ struct Frame {
     stride: isize,
 }
 
-unsafe fn frame_at(reader: &IMFSourceReader, stream: u32, seconds: f64) -> Result<Option<Frame>, String> {
+unsafe fn frame_at(
+    reader: &IMFSourceReader, stream: u32, seconds: f64, at_seek_point: bool,
+) -> Result<Option<Frame>, String> {
     unsafe {
         let position =
             windows::Win32::System::Com::StructuredStorage::PROPVARIANT::from((seconds * HUNDRED_NANOSECONDS) as i64);
@@ -330,7 +350,9 @@ unsafe fn frame_at(reader: &IMFSourceReader, stream: u32, seconds: f64) -> Resul
                 return Ok(None);
             }
             let Some(sample) = sample else { continue };
-            if timestamp < target {
+            // The source reader seeks to a nearby keyframe. A sheet can use its first
+            // frame instead of decoding forward through the GOP to reach the exact time.
+            if !at_seek_point && timestamp < target {
                 continue;
             }
             return copy_frame(reader, stream, &sample).map(Some);

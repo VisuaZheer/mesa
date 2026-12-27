@@ -99,7 +99,7 @@ jobs:
     needs: sync
     if: needs.sync.outputs.commit != ''
     runs-on: windows-2025
-    timeout-minutes: 120
+    timeout-minutes: 240
     permissions:
       contents: read
     env:
@@ -125,7 +125,16 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:
-          workspaces: app/src-tauri
+          workspaces: |
+            app/src-tauri
+            seek
+      - name: Test and build seek
+        working-directory: seek
+        run: |
+          cargo test --locked
+          cargo build --release --locked
+          mkdir -p ../app/src-tauri/runtime
+          cp target/release/seek.exe ../app/src-tauri/runtime/seek.exe
       - uses: jakoch/install-vulkan-sdk-action@v1
         with:
           vulkan_version: 1.4.363.1
@@ -149,8 +158,14 @@ jobs:
         working-directory: app
       - run: npm run test --if-present
         working-directory: app
-      - run: cargo test --locked
+      # The same profile and feature as the installer build, so the dependencies are compiled once.
+      - name: Compile the Mesa tests
+        run: cargo test --release --locked --features tauri/custom-protocol --no-run
         working-directory: app/src-tauri
+      - name: Run the Mesa tests
+        run: cargo test --release --locked --features tauri/custom-protocol
+        working-directory: app/src-tauri
+        timeout-minutes: 15
 
       - name: Generate the Light Tauri config
         run: node .github/scripts/light.mjs config "$RUNNER_TEMP/light-ci.conf.json"
@@ -167,12 +182,17 @@ jobs:
           rm -rf src-tauri/target/llama-build src-tauri/target/release/bundle
           npx tauri build --config "$RUNNER_TEMP/light-ci.conf.json"
 
+      - name: Test silent install, update and uninstall
+        shell: pwsh
+        run: .github/scripts/test-light-installer.ps1
+
       - name: Collect the installer, portable zip and updater manifest
         run: |
           mkdir out
           cp app/src-tauri/target/release/bundle/nsis/*-setup.exe{,.sig} out/
-          mkdir -p portable/Mesa
+          mkdir -p portable/Mesa/bin
           cp app/src-tauri/target/release/mesa-app.exe app/src-tauri/runtime/ocr/*.dll portable/Mesa/
+          cp app/src-tauri/runtime/seek.exe portable/Mesa/bin/
           cp -r app/src-tauri/runtime/llama portable/Mesa/llama
           touch portable/Mesa/portable
           (cd portable && 7z a -tzip "../out/Mesa_${LIGHT_VERSION}_x64_portable.zip" Mesa)

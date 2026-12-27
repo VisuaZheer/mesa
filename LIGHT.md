@@ -4,6 +4,10 @@ Mesa Light is an unofficial fork of [Mesa by biantsh](https://github.com/biantsh
 Thanks to biantsh for building Mesa and sharing it under the MIT License.
 The fork uses less memory while it waits in the background by loading models and windows as needed.
 
+## Find files from the terminal
+`seek` searches your files by name or content from a Windows terminal.
+See the [seek guide](docs/seek.md) for examples, setup, and scripting.
+
 ## What we measured
 
 We measured on one Windows 11 PC with a 12 GB NVIDIA graphics card while the PC was busy with other work.

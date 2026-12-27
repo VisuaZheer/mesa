@@ -53,8 +53,12 @@ pub(crate) use opendocument::is_encrypted;
 pub use picture::decode_within_limits;
 pub use pipeline::{GENTLE_SLOWDOWN, Pipeline};
 pub use prepare::{MOST_PIECES, Prepared, ReadText, Unit, passages, prepare, sample};
-#[cfg(target_os = "linux")]
+#[cfg(any(windows, target_os = "linux"))]
 pub use raw::{EXTENSIONS as RAW_EXTENSIONS, decode as raw_photo};
+#[cfg(windows)]
+pub(crate) use {
+    picture::decode as decode_still, video::bitmap_at as video_bitmap_at, wic::decode as decode_system_still,
+};
 
 #[cfg(target_os = "macos")]
 pub fn video_frame(path: &std::path::Path) -> Option<Vec<u8>> {

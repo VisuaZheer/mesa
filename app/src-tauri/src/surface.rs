@@ -177,13 +177,13 @@ fn grouped(n: u64) -> String {
     out
 }
 
-pub fn start(app: AppHandle, data_dir: PathBuf) {
+pub fn start(app: AppHandle, data_dir: PathBuf, notification_id: String) {
     let spawned = thread::Builder::new().name("progress-surface".into()).spawn(move || {
         let act: Arc<dyn Fn(Action) + Send + Sync> = {
             let app = app.clone();
             Arc::new(move |action| act(&app, action))
         };
-        let mut surface = platform(&app, &data_dir, act);
+        let mut surface = platform(&app, &data_dir, &notification_id, act);
         let mut controller = Controller::default();
         #[cfg(windows)]
         let mut tray = tray::Shown::default();
@@ -226,8 +226,8 @@ fn act(app: &AppHandle, action: Action) {
 }
 
 #[cfg(windows)]
-fn platform(app: &AppHandle, data_dir: &Path, act: Arc<dyn Fn(Action) + Send + Sync>) -> Box<dyn Surface> {
-    match crate::toast::Toast::new(&app.config().identifier, data_dir, act) {
+fn platform(_: &AppHandle, data_dir: &Path, notification_id: &str, act: Arc<dyn Fn(Action) + Send + Sync>) -> Box<dyn Surface> {
+    match crate::toast::Toast::new(notification_id, data_dir, act) {
         Ok(toast) => Box::new(toast),
         Err(e) => {
             eprintln!("Mesa: can't show indexing progress in the notifications: {e}");
@@ -237,12 +237,12 @@ fn platform(app: &AppHandle, data_dir: &Path, act: Arc<dyn Fn(Action) + Send + S
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
-fn platform(app: &AppHandle, _: &Path, _: Arc<dyn Fn(Action) + Send + Sync>) -> Box<dyn Surface> {
+fn platform(app: &AppHandle, _: &Path, _: &str, _: Arc<dyn Fn(Action) + Send + Sync>) -> Box<dyn Surface> {
     Box::new(menu_bar::MenuBar { app: app.clone() })
 }
 
 #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
-fn platform(_: &AppHandle, _: &Path, _: Arc<dyn Fn(Action) + Send + Sync>) -> Box<dyn Surface> {
+fn platform(_: &AppHandle, _: &Path, _: &str, _: Arc<dyn Fn(Action) + Send + Sync>) -> Box<dyn Surface> {
     Box::new(Nowhere)
 }
 
