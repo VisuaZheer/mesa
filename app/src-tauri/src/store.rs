@@ -417,6 +417,17 @@ impl Store {
         Ok(stopped.is_some())
     }
 
+    pub fn migrate_legacy_pause(&mut self) -> Result<bool> {
+        let tx = self.conn.transaction()?;
+        tx.execute(
+            "INSERT OR IGNORE INTO meta (key, value) SELECT 'stopped', '1' FROM meta WHERE key = 'paused'",
+            [],
+        )?;
+        tx.execute("DELETE FROM meta WHERE key = 'paused'", [])?;
+        tx.commit()?;
+        self.is_stopped()
+    }
+
     pub fn set_stopped(&self, stopped: bool) -> Result<()> {
         if stopped {
             self.conn
@@ -672,25 +683,31 @@ impl Store {
             .query_row(params![dir, name, CONFIG_ID, SHALLOW_ID], |r| r.get(0))?)
     }
 
-    pub fn shallow_files(&self, most: usize) -> Result<Vec<(PathBuf, Category)>> {
+    pub fn shallow_files(&self, most: usize, roots: Option<&[PathBuf]>) -> Result<Vec<(PathBuf, Category)>> {
         let mut statement = self
             .conn
             .prepare_cached("SELECT dir_id, name, category FROM files WHERE embedded_with = ?1 LIMIT ?2")?;
-        let rows: Vec<(i64, String, i64)> = statement
-            .query_map(params![SHALLOW_ID, most as i64], |r| {
-                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
-            })?
-            .collect::<rusqlite::Result<_>>()?;
+        let limit = if roots.is_some() { -1 } else { most as i64 };
+        let rows = statement.query_map(params![SHALLOW_ID, limit], |r| {
+            Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get(2)?))
+        })?;
         let mut folders: HashMap<i64, PathBuf> = HashMap::new();
-        let mut found = Vec::with_capacity(rows.len());
-        for (dir, name, code) in rows {
+        let mut found = Vec::new();
+        for row in rows {
+            if found.len() == most {
+                break;
+            }
+            let (dir, name, code) = row?;
             let Some(category) = category_from_code(code) else {
                 continue;
             };
             if !folders.contains_key(&dir) {
                 folders.insert(dir, dir_path(&self.conn, dir)?);
             }
-            found.push((folders[&dir].join(name), category));
+            let path = folders[&dir].join(name);
+            if roots.is_none_or(|roots| roots.iter().any(|root| path.starts_with(root))) {
+                found.push((path, category));
+            }
         }
         Ok(found)
     }
@@ -2533,9 +2550,17 @@ mod tests {
         assert!(!store.has_stale_files().unwrap());
         assert_eq!(store.shallow_count().unwrap(), 1);
         assert_eq!(
-            store.shallow_files(10).unwrap(),
+            store.shallow_files(10, None).unwrap(),
             vec![(folder("films").join("clip.mp4"), Category::Video)]
         );
+        let clip = folder("films").join("clip.mp4");
+        for root in [folder("films"), clip.clone()] {
+            assert_eq!(
+                store.shallow_files(1, Some(&[root])).unwrap(),
+                [(clip.clone(), Category::Video)]
+            );
+        }
+        assert!(store.shallow_files(1, Some(&[folder("other")])).unwrap().is_empty());
         assert!(
             store
                 .changes(&scan("films", vec![video(Depth::Full, &[])]))

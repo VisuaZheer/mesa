@@ -84,14 +84,23 @@ fn can_change() -> bool {
     if cfg!(debug_assertions) {
         return false;
     }
-    if is_portable() {
-        return true;
-    }
-    // A copy that runs on other data is for testing, and must leave the sign-in entry alone.
-    if std::env::var_os("MESA_DATA_DIR").is_some_and(|dir| !dir.is_empty()) {
+    // A copy that runs on other data must leave the sign-in entry alone, even in portable mode.
+    let overridden = std::env::var_os("MESA_DATA_DIR").is_some();
+    #[cfg(windows)]
+    return windows_can_change(overridden, is_portable(), || {
+        tauri::utils::platform::bundle_type().is_some()
+    });
+    #[cfg(not(windows))]
+    if overridden {
         return false;
     }
+    #[cfg(not(windows))]
     !(cfg!(target_os = "macos") && std::env::current_exe().is_ok_and(|exe| not_installed(&exe)))
+}
+
+#[cfg(windows)]
+fn windows_can_change(overridden: bool, portable: bool, bundled: impl FnOnce() -> bool) -> bool {
+    !overridden && (portable || bundled())
 }
 
 pub fn system_says(app: &AppHandle) -> Option<bool> {
@@ -401,6 +410,16 @@ mod tests {
         std::fs::write(folder.join(PORTABLE_MARKER), b"").unwrap();
         assert_eq!(portable_data_in(&folder), Some(folder.join(PORTABLE_DATA)));
         std::fs::remove_dir_all(&folder).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn other_data_disables_autostart_even_for_portable_copies() {
+        assert!(!windows_can_change(true, true, || true));
+        assert!(!windows_can_change(true, false, || true));
+        assert!(windows_can_change(false, true, || false));
+        assert!(windows_can_change(false, false, || true));
+        assert!(!windows_can_change(false, false, || false));
     }
 
     #[test]

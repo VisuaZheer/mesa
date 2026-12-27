@@ -172,6 +172,7 @@ pub enum Now {
 
 struct ControlState {
     starts: Starts,
+    asked_roots: Vec<PathBuf>,
     paused: bool,
     epoch: u64,
     turbo: bool,
@@ -184,6 +185,7 @@ impl Control {
         Self {
             state: Mutex::new(ControlState {
                 starts: Starts::AtOnce,
+                asked_roots: Vec::new(),
                 paused,
                 epoch: 0,
                 turbo,
@@ -212,6 +214,7 @@ impl Control {
     fn change(&self, starts: Starts, paused: bool) {
         let mut state = lock(&self.state);
         state.starts = starts;
+        state.asked_roots.clear();
         if state.paused != paused {
             state.paused = paused;
             state.epoch += 1;
@@ -223,11 +226,12 @@ impl Control {
         self.change(Starts::WhenFree { asked: None, stopped }, true);
     }
 
-    pub fn start_now(&self, now: Now) {
+    pub fn start_now(&self, now: Now, roots: &[PathBuf]) {
         let mut state = lock(&self.state);
         if let Starts::WhenFree { asked, .. } = &mut state.starts {
             if *asked != Some(Now::Everything) {
                 *asked = Some(now);
+                state.asked_roots.extend_from_slice(roots);
             }
             if state.paused {
                 state.paused = false;
@@ -238,14 +242,27 @@ impl Control {
         }
     }
 
+    pub fn refinement_roots(&self) -> Option<Vec<PathBuf>> {
+        let state = lock(&self.state);
+        matches!(
+            state.starts,
+            Starts::WhenFree {
+                asked: Some(Now::What),
+                ..
+            }
+        )
+        .then(|| state.asked_roots.clone())
+    }
+
     /// What was asked for is done, unless more has come since `seen`: from now on it waits again.
-    pub fn finished(&self, everything: bool, seen: u64) {
+    pub fn finished(&self, seen: u64) {
         let mut state = lock(&self.state);
         if state.work == seen
             && let Starts::WhenFree { asked, .. } = &mut state.starts
-            && asked.is_some_and(|asked| everything || asked == Now::What)
+            && asked.is_some()
         {
             *asked = None;
+            state.asked_roots.clear();
             state.paused = true;
             state.epoch += 1;
             self.changed.notify_all();
@@ -299,7 +316,7 @@ impl Control {
 
     pub fn changed_since(&self, epoch: u64) -> bool {
         let state = lock(&self.state);
-        state.paused || state.epoch != epoch
+        state.shut || state.paused || state.epoch != epoch
     }
 
     pub fn poke(&self) {
@@ -336,7 +353,7 @@ impl Control {
 
     pub fn wait_while_paused(&self) {
         let mut state = lock(&self.state);
-        while state.paused {
+        while state.paused && !state.shut {
             state = self.changed.wait(state).unwrap_or_else(|e| e.into_inner());
         }
     }
@@ -345,7 +362,7 @@ impl Control {
         loop {
             let epoch = {
                 let state = lock(&self.state);
-                if !state.paused {
+                if state.shut || !state.paused {
                     return;
                 }
                 state.epoch
@@ -356,7 +373,7 @@ impl Control {
             let state = lock(&self.state);
             drop(
                 self.changed
-                    .wait_while(state, |state| state.paused && state.epoch == epoch)
+                    .wait_while(state, |state| !state.shut && state.paused && state.epoch == epoch)
                     .unwrap_or_else(|e| e.into_inner()),
             );
         }
@@ -498,7 +515,7 @@ pub struct Stats {
 impl Index {
     #[cfg(test)]
     pub fn open(dir: &Path, embedder: Arc<dyn Embedder>) -> store::Result<Self> {
-        Self::open_with(dir, embedder, true, Some(Categories::ALL))
+        Self::open_with(dir, embedder, true, Some(Categories::ALL), false)
     }
 
     pub fn open_with(
@@ -506,6 +523,7 @@ impl Index {
         embedder: Arc<dyn Embedder>,
         turbo: bool,
         chosen: Option<Categories>,
+        when_free: bool,
     ) -> store::Result<Self> {
         embedder.set_eco(!turbo);
         let mut store = Store::open(dir)?;
@@ -540,10 +558,17 @@ impl Index {
         }
         let roots: Vec<PathBuf> = unfinished.iter().map(|(_, root)| root.clone()).collect();
         let already = store.files_under_each(&roots).unwrap_or_else(|_| vec![0; roots.len()]);
-        let paused = store.is_paused()?;
-        if paused && unfinished.is_empty() {
-            store.set_paused(false)?;
-        }
+        let control = if when_free {
+            let control = Control::with_turbo(true, turbo);
+            control.start_when_free(store.migrate_legacy_pause()?);
+            control
+        } else {
+            let paused = store.is_paused()?;
+            if paused && unfinished.is_empty() {
+                store.set_paused(false)?;
+            }
+            Control::with_turbo(paused && !unfinished.is_empty(), turbo)
+        };
         let counts = store.counts();
         let shared = Arc::new(Shared {
             store: Mutex::new(store),
@@ -551,7 +576,7 @@ impl Index {
             excluded: Mutex::new(excluded),
             pending: Mutex::new(Pending::default()),
             progress: Mutex::new(ProgressState::default()),
-            control: Control::with_turbo(paused && !unfinished.is_empty(), turbo),
+            control,
             quiet: Mutex::default(),
             embedder,
             counts,
@@ -588,10 +613,16 @@ impl Index {
         for ((id, root), already) in unfinished.into_iter().zip(already) {
             index.queue_job_having_done(id, root, already);
         }
+        #[cfg(windows)]
+        if when_free {
+            crate::caretaker::spawn(Arc::downgrade(&index.shared));
+        }
         Ok(index)
     }
 
     pub fn shut_down(&self) {
+        self.shared.control.shut_down();
+        let _ = lock(&self.counter).send(());
         self.shared.embedder.release();
     }
 
@@ -1173,13 +1204,6 @@ impl Index {
         self.shared.control.more_work();
     }
 
-    /// From now on indexing waits until the computer isn't being used, or until the user asks for it.
-    pub fn only_when_free(&self) {
-        let stopped = lock(&self.shared.store).is_stopped().unwrap_or(false);
-        self.shared.control.start_when_free(stopped);
-        crate::caretaker::spawn(Arc::downgrade(&self.shared));
-    }
-
     pub fn standing(&self) -> Standing {
         match self.shared.control.starts() {
             Starts::AtOnce => Standing::AtOnce,
@@ -1296,7 +1320,7 @@ impl Index {
 
     pub fn check_for_added_types(&self) {
         self.check_for_changes();
-        self.shared.control.start_now(Now::Everything);
+        self.shared.control.start_now(Now::Everything, &[]);
         if self.shared.always_full_speed.load(Ordering::SeqCst) {
             self.shared.asked_checks.store(true, Ordering::SeqCst);
             self.shared.set_turbo(true);
@@ -1344,7 +1368,7 @@ impl Index {
             store.set_stopped(paused)?;
             self.shared.control.start_when_free(paused);
             if !paused {
-                self.shared.control.start_now(Now::Everything);
+                self.shared.control.start_now(Now::Everything, &[]);
             }
             return Ok(());
         }
@@ -1435,7 +1459,7 @@ impl Index {
         if let Starts::WhenFree { stopped, .. } = self.shared.control.starts()
             && (!active || !stopped)
         {
-            self.shared.control.start_now(Now::What);
+            self.shared.control.start_now(Now::What, roots);
         }
         if self.shared.always_full_speed.load(Ordering::SeqCst) {
             self.shared.set_turbo(true);
@@ -1531,8 +1555,7 @@ impl Chores {
 
 impl Drop for Index {
     fn drop(&mut self) {
-        self.shared.control.shut_down();
-        self.shared.embedder.release();
+        self.shut_down();
     }
 }
 
@@ -2238,6 +2261,40 @@ mod tests {
         );
     }
 
+    #[test]
+    fn light_startup_migrates_legacy_pause_before_restoring_jobs() {
+        let (_root, data, _) = interrupted_run("legacy-pause", true);
+        let open = || Index::open_with(&data, embedder(), true, Some(Categories::ALL), true).unwrap();
+        {
+            let index = open();
+            assert_eq!(index.standing(), Standing::Stopped);
+            let store = lock(&index.shared.store);
+            assert!(!store.is_paused().unwrap());
+            assert_eq!(store.count_rows("files"), 1);
+            drop(store);
+            index.set_paused(false).unwrap();
+            wait_until("resumed work was indexed", || {
+                lock(&index.shared.store).count_rows("files") == 4
+            });
+        }
+        assert_ne!(open().standing(), Standing::Stopped);
+    }
+
+    #[test]
+    fn shutdown_releases_workers_waiting_on_restored_jobs() {
+        let (_root, data, _) = interrupted_run("shutdown-paused", true);
+        let index = Index::open_with(&data, embedder(), true, Some(Categories::ALL), true).unwrap();
+        let shared = Arc::downgrade(&index.shared);
+        wait_until("restored job is waiting on pause", || {
+            !lock(&index.shared.progress).has_waiting()
+        });
+        index.shut_down();
+        drop(index);
+        wait_until("indexer and counter have released the index", || {
+            shared.strong_count() == 0
+        });
+    }
+
     fn holds_still(f: &Fixture, files: i64) {
         thread::sleep(Duration::from_millis(400));
         assert_eq!(f.count("files"), files);
@@ -2270,17 +2327,21 @@ mod tests {
     fn what_is_asked_for_is_indexed_at_once_and_then_it_waits_again() {
         let f = Fixture::new("asked");
         f.index.shared.control.start_when_free(false);
+        f.index.index_breadth_first();
+        fs::write(f.photos.join("clip.mp4"), "x").unwrap();
         f.index.set(&f.photos, true).unwrap();
         f.settle();
-        assert_eq!(f.count("files"), 4);
+        assert_eq!(f.count("files"), 5);
         wait_until("it waits again", || f.index.standing() == Standing::Waiting);
+        assert_eq!(lock(&f.index.shared.store).shallow_count().unwrap(), 0);
 
-        fs::write(f.photos.join("new.jpg"), "x").unwrap();
+        fs::write(f.photos.join("new.mp4"), "x").unwrap();
         f.index.check_for_changes();
-        holds_still(&f, 4);
+        holds_still(&f, 5);
         f.index.set_paused(false).unwrap();
-        wait_until("the new file is indexed", || f.count("files") == 5);
+        wait_until("the new file is indexed", || f.count("files") == 6);
         wait_until("it waits again", || f.index.standing() == Standing::Waiting);
+        assert_eq!(lock(&f.index.shared.store).shallow_count().unwrap(), 0);
     }
 
     #[test]

@@ -35,7 +35,8 @@ const SERVER: &str = if cfg!(windows) {
 
 const SLOTS: usize = 8;
 const TEXT_SLOTS: usize = 2;
-const QUERY_TOKENS: usize = 512;
+// Allow one token per query byte, the 29-byte prompt prefix, and special tokens.
+const QUERY_TOKENS: usize = 1536;
 const QUERY_THREADS: usize = 4;
 const QUERY_KEPT: Duration = Duration::from_secs(120);
 const INDEXING_KEPT: Duration = Duration::from_secs(10);

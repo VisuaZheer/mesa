@@ -243,6 +243,10 @@ fn fill_the_screen(window: &WebviewWindow) {
 }
 
 pub fn show(app: &AppHandle) {
+    let watch = WATCH.fetch_add(1, Ordering::SeqCst) + 1;
+    if crate::main_window::reopen_after_destroy(LABEL) {
+        return;
+    }
     if let Some(index) = app.try_state::<crate::index::Index>() {
         index.look_soon();
     }
@@ -268,7 +272,6 @@ pub fn show(app: &AppHandle) {
     let _ = window.show();
     take_keyboard(&window);
     let _ = app.emit_to(LABEL, SHOWN_EVENT, ());
-    let watch = WATCH.fetch_add(1, Ordering::SeqCst) + 1;
     #[cfg(not(target_os = "linux"))]
     {
         let app = app.clone();
@@ -281,7 +284,7 @@ pub fn show(app: &AppHandle) {
 pub fn hide(app: &AppHandle) {
     SHOWN.store(false, Ordering::SeqCst);
     PICKING.store(false, Ordering::SeqCst);
-    WATCH.fetch_add(1, Ordering::SeqCst);
+    let hidden = WATCH.fetch_add(1, Ordering::SeqCst) + 1;
     if let Some(window) = app.get_webview_window(LABEL) {
         let _ = window.set_ignore_cursor_events(false);
         #[cfg(target_os = "linux")]
@@ -289,7 +292,6 @@ pub fn hide(app: &AppHandle) {
         let _ = window.hide();
     }
     let _ = app.emit_to(LABEL, HIDDEN_EVENT, ());
-    let hidden = WATCH.load(Ordering::SeqCst);
     crate::main_window::put_away_later(app, LABEL, move || WATCH.load(Ordering::SeqCst) == hidden);
 }
 

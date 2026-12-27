@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod browse;
+#[cfg(windows)]
 mod caretaker;
 #[cfg(target_os = "macos")]
 mod cgimage;
@@ -263,9 +264,8 @@ fn main() {
             let embedder = embed::for_this_platform(&dir, resources.as_deref(), settings.get().device());
             // Only looks whether the model is there: it is loaded for a search or for indexing, and put away after.
             embedder.warm_up();
-            let index = index::Index::open_with(&dir, embedder, false, settings.get().indexed_before())
+            let index = index::Index::open_with(&dir, embedder, false, settings.get().indexed_before(), cfg!(windows))
                 .map_err(|e| format!("Couldn't open the index in {}: {e}", dir.display()))?;
-            index.only_when_free();
             index.set_always_full_speed(settings.get().always_full_speed);
             index.index_breadth_first();
             let access = folder_access::FolderAccess::open(&dir, app.path().home_dir().ok().as_deref());
@@ -378,6 +378,11 @@ fn main() {
             tauri::RunEvent::ExitRequested { code: None, api, .. } => api.prevent_exit(),
             #[cfg(target_os = "macos")]
             tauri::RunEvent::Reopen { .. } => main_window::show(app),
+            tauri::RunEvent::WindowEvent {
+                label,
+                event: WindowEvent::Destroyed,
+                ..
+            } => main_window::destroyed(app, &label),
             tauri::RunEvent::Exit => {
                 if let Some(index) = app.try_state::<index::Index>() {
                     index.shut_down();

@@ -44,7 +44,6 @@ pub fn work(shared: &Shared) {
             do_run(shared, run);
             continue;
         }
-        shared.control.finished(false, seen);
         if shared.control.holds_back() {
             shared.set_turbo(false);
             power::follow(true);
@@ -61,18 +60,23 @@ pub fn work(shared: &Shared) {
                 power::follow(true);
             }
         }
-        let next = lock(&shared.quiet).next();
+        let roots = shared.control.refinement_roots();
+        let next = if roots.is_some() {
+            None
+        } else {
+            lock(&shared.quiet).next()
+        };
         if let Some(path) = next {
             power::keep_pace(true);
             check(shared, &path);
             continue;
         }
-        if deepen(shared, seen) {
+        if deepen(shared, seen, roots.as_deref()) {
             power::keep_pace(true);
             continue;
         }
         power::keep_pace(false);
-        shared.control.finished(true, seen);
+        shared.control.finished(seen);
         if shared.control.wait_for_work(seen) {
             break;
         }
@@ -87,14 +91,14 @@ fn starts_shallow(file: &ScannedFile, reads_text: bool) -> bool {
     }
 }
 
-fn deepen(shared: &Shared, seen: u64) -> bool {
+fn deepen(shared: &Shared, seen: u64, roots: Option<&[PathBuf]>) -> bool {
     if shared.control.is_paused() {
         return false;
     }
     let found = {
         let store = lock(&shared.store);
         store
-            .shallow_files(DEEPEN_FILES)
+            .shallow_files(DEEPEN_FILES, roots)
             .and_then(|files| Ok((files, store.shallow_count()?)))
     };
     let (files, left) = match found {
@@ -223,6 +227,9 @@ fn do_run(shared: &Shared, mut run: Vec<Job>) {
 fn work_on(shared: &Shared, job: Job) {
     shared.wait_while_paused_for(Some(job.ticket));
     await_counts(shared, job.ticket);
+    if shared.control.is_shut() {
+        return;
+    }
     let stored = walk(shared, job.ticket, &job.root);
     let wanted = lock(&shared.progress).finish_job(job.ticket);
 
@@ -258,6 +265,9 @@ fn walk_files(shared: &Shared, mine: Vec<Job>) {
     for job in &mine {
         power::follow(shared.is_gentle());
         walker.stored &= walker.batch.pause_point(shared);
+        if shared.control.is_shut() {
+            return;
+        }
         match scan_file(&job.root, shared.types()).filter(|_| shared.is_indexed(&job.root)) {
             Some(scan) => walker.add_root(scan, &job.root),
             None => walker.release(&job.root),
@@ -289,7 +299,7 @@ fn check(shared: &Shared, path: &Path) {
         return;
     }
     shared.control.wait_while_paused();
-    if !shared.is_indexed(path) {
+    if shared.control.is_shut() || !shared.is_indexed(path) {
         return;
     }
     walk_tree(shared, Tracking::Unseen, path);
@@ -311,7 +321,7 @@ pub fn is_gone(path: &Path) -> bool {
 const COUNT_POLL: Duration = Duration::from_millis(20);
 
 fn await_counts(shared: &Shared, ticket: u64) {
-    loop {
+    while !shared.control.is_shut() {
         let ready = lock(&shared.progress).ready(ticket);
         match ready {
             Some(true) => return lock(&shared.progress).release(),
@@ -336,6 +346,9 @@ pub fn count_ahead(shared: &Shared, wake: Receiver<()>) {
             if shared.control.holds_back() {
                 shared.control.wait_while_paused();
             }
+            if shared.control.is_shut() {
+                return;
+            }
             let next = lock(&shared.progress).next_to_count();
             let Some((ticket, root)) = next else { break };
             count_files(shared, ticket, &root);
@@ -358,7 +371,7 @@ fn count_files(shared: &Shared, ticket: u64, root: &Path) {
             if shared.control.holds_back() {
                 shared.wait_while_paused_for(Some(ticket));
             }
-            lock(&shared.progress).has(ticket)
+            !shared.control.is_shut() && lock(&shared.progress).has(ticket)
         },
         found_in,
     );
@@ -400,7 +413,8 @@ fn supported_files(
             subdirs
         });
         total.into_inner()
-    } else if browse::is_file_like(root)
+    } else if go_on()
+        && browse::is_file_like(root)
         && counted(root)
         && !crate::cloud::is_cloud_only_path(root)
         && root
@@ -432,7 +446,8 @@ fn walk_tree(shared: &Shared, tracking: Tracking, root: &Path) -> bool {
                     shared.wait_while_paused_for(tracking.ticket());
                     let dropped = matches!(tracking, Tracking::Job(ticket) if !lock(&shared.progress).has(ticket));
 
-                    let found = if !dropped
+                    let found = if !shared.control.is_shut()
+                        && !dropped
                         && shared.is_indexed(&dir)
                         && !crate::cloud::is_remote(&dir)
                         && (in_progress || !lock(&shared.progress).has_waiting())
@@ -487,7 +502,7 @@ fn walk_tree(shared: &Shared, tracking: Tracking, root: &Path) -> bool {
     if let Tracking::Seen(ticket) = walker.batch.tracking {
         lock(&shared.progress).finish_job(ticket);
     }
-    stored
+    stored && !shared.control.is_shut()
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -673,6 +688,10 @@ impl<'a> Walker<'a> {
                 break;
             }
             self.stored &= self.batch.pause_point(shared);
+            if shared.control.is_shut() {
+                self.fail();
+                break;
+            }
 
             let epoch = shared.control.epoch();
             let breadth_first =

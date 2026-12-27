@@ -32,6 +32,7 @@ static OPENING: AtomicBool = AtomicBool::new(false);
 /// A closed window's page takes hundreds of megabytes, so it is put away soon after closing.
 const KEPT_AFTER_CLOSING: Duration = Duration::from_secs(60);
 static MAKING: Mutex<Vec<&'static str>> = Mutex::new(Vec::new());
+static DESTROYING: Mutex<Vec<(&'static str, bool)>> = Mutex::new(Vec::new());
 static GO_TO: Mutex<Option<String>> = Mutex::new(None);
 static CLOSED: AtomicU64 = AtomicU64::new(0);
 
@@ -78,13 +79,53 @@ pub fn put_away_later(app: &AppHandle, label: &'static str, is_current: impl Fn(
     let app = app.clone();
     std::thread::spawn(move || {
         std::thread::sleep(KEPT_AFTER_CLOSING);
-        if is_current()
-            && let Some(window) = app.get_webview_window(label)
-            && !window.is_visible().unwrap_or(true)
+        let Some(window) = app.get_webview_window(label) else {
+            return;
+        };
+        if window.is_visible().unwrap_or(true) {
+            return;
+        }
         {
-            let _ = window.destroy();
+            let mut destroying = lock(&DESTROYING);
+            if !is_current() || destroying.iter().any(|(pending, _)| *pending == label) {
+                return;
+            }
+            destroying.push((label, false));
+        }
+        if let Err(e) = window.destroy() {
+            eprintln!("Mesa: couldn't put away the {label} window: {e}");
+            destroyed(&app, label);
         }
     });
+}
+
+/// A show request during destruction is replayed once Tauri has removed the old window.
+pub fn reopen_after_destroy(label: &str) -> bool {
+    let mut destroying = lock(&DESTROYING);
+    if let Some((_, reopen)) = destroying.iter_mut().find(|(pending, _)| *pending == label) {
+        *reopen = true;
+        true
+    } else {
+        false
+    }
+}
+
+fn finish_destroying(label: &str) -> bool {
+    let mut destroying = lock(&DESTROYING);
+    destroying
+        .iter()
+        .position(|(pending, _)| *pending == label)
+        .is_some_and(|at| destroying.swap_remove(at).1)
+}
+
+pub fn destroyed(app: &AppHandle, label: &str) {
+    if finish_destroying(label) {
+        match label {
+            LABEL => show(app),
+            crate::widget::LABEL => crate::widget::show(app),
+            _ => {}
+        }
+    }
 }
 
 /// Makes the window at the start, unless Mesa starts in the background. Its page shows it once it is painted.
@@ -260,6 +301,9 @@ pub fn show(app: &AppHandle) {
     }
     CLOSED.fetch_add(1, Ordering::SeqCst);
     KEEP_HIDDEN.store(false, Ordering::SeqCst);
+    if reopen_after_destroy(LABEL) {
+        return;
+    }
     if let Some(window) = app.get_webview_window(LABEL) {
         SHOWN_ONCE.store(true, Ordering::SeqCst);
         bring_up(&window, false);
@@ -375,5 +419,19 @@ pub fn open_from_widget(app: &AppHandle, screen: String) {
 pub fn page_is_ready(app: &AppHandle) {
     if OPENING.swap(false, Ordering::SeqCst) {
         show(app);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_window_requested_during_destruction_reopens() {
+        lock(&DESTROYING).extend([("test-main", false), ("test-widget", false)]);
+        assert!(reopen_after_destroy("test-main"));
+        assert!(finish_destroying("test-main"));
+        assert!(!finish_destroying("test-widget"));
+        assert!(!reopen_after_destroy("test-main"));
     }
 }

@@ -29,7 +29,7 @@ const CHECK_TIMEOUT: Duration = Duration::from_secs(30);
 const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(60 * 60);
 const PROGRESS_EVERY: Duration = Duration::from_millis(250);
 const OPEN_AFTER_FILE: &str = "updated-open-window";
-const RELEASES_URL: &str = "https://github.com/biantsh/mesa/releases/tag";
+const RELEASES_URL: &str = "https://github.com/VisuaZheer/mesa/releases/tag";
 
 #[derive(Serialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]

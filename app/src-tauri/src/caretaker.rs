@@ -20,8 +20,7 @@ const GIB: u64 = 1 << 30;
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Loads {
     pub others_processor: f64,
-    pub others_graphics: f64,
-    pub others_video: f64,
+    pub graphics: Option<(f64, f64)>,
     pub free_memory: u64,
     pub on_battery: bool,
 }
@@ -31,8 +30,8 @@ impl Loads {
     fn leave_room(&self, running: bool) -> bool {
         let (processor, graphics, memory) = if running { (0.7, 0.3, 2 * GIB) } else { (0.5, 0.15, 5 * GIB) };
         self.others_processor <= processor
-            && self.others_graphics <= graphics
-            && self.others_video <= 0.02
+            // Unknown graphics load cannot establish that the computer is free.
+            && self.graphics.is_some_and(|(used, video)| used <= graphics && video <= 0.02)
             && self.free_memory >= memory
             && !self.on_battery
     }
@@ -115,7 +114,6 @@ pub fn spawn(shared: Weak<Shared>) {
     }
 }
 
-#[cfg(windows)]
 mod imp {
     use std::{collections::HashMap, time::Duration};
 
@@ -127,9 +125,9 @@ mod imp {
                     CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
                 },
                 Performance::{
-                    PDH_FMT_COUNTERVALUE_ITEM_W, PDH_FMT_DOUBLE, PDH_HCOUNTER, PDH_HQUERY, PDH_MORE_DATA,
-                    PdhAddEnglishCounterW, PdhCloseQuery, PdhCollectQueryData, PdhGetFormattedCounterArrayW,
-                    PdhOpenQueryW,
+                    PDH_CSTATUS_NEW_DATA, PDH_CSTATUS_VALID_DATA, PDH_FMT_COUNTERVALUE_ITEM_W, PDH_FMT_DOUBLE,
+                    PDH_HCOUNTER, PDH_HQUERY, PDH_MORE_DATA, PdhAddEnglishCounterW, PdhCloseQuery, PdhCollectQueryData,
+                    PdhGetFormattedCounterArrayW, PdhOpenQueryW,
                 },
                 Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS},
                 SystemInformation::{GetTickCount, GlobalMemoryStatusEx, MEMORYSTATUSEX},
@@ -186,7 +184,7 @@ mod imp {
                 .map(|(id, &time)| time.saturating_sub(self.ours.get(id).copied().unwrap_or(0)))
                 .sum();
             (self.all, self.ours) = (all, ours);
-            let (others_graphics, others_video) = self.graphics.as_ref().map_or((0.0, 0.0), |g| g.others(&family));
+            let graphics = self.graphics.as_ref().and_then(|g| g.others(&family));
 
             let mut memory = MEMORYSTATUSEX {
                 dwLength: size_of::<MEMORYSTATUSEX>() as u32,
@@ -197,8 +195,7 @@ mod imp {
             let on_battery = unsafe { GetSystemPowerStatus(&mut power) }.is_ok() && power.ACLineStatus == 0;
             Loads {
                 others_processor: busy.saturating_sub(own) as f64 / passed,
-                others_graphics,
-                others_video,
+                graphics,
                 // What is promised to programs counts too: this computer's page file can be nearly full.
                 free_memory: if known { memory.ullAvailPhys.min(memory.ullAvailPageFile) } else { 0 },
                 on_battery,
@@ -290,17 +287,18 @@ mod imp {
         }
 
         /// The busiest kind of engine, as the Task Manager counts it, and the engines that decode video.
-        fn others(&self, family: &[u32]) -> (f64, f64) {
+        fn others(&self, family: &[u32]) -> Option<(f64, f64)> {
             let mut kinds: HashMap<String, f64> = HashMap::new();
+            let mut measured = false;
             unsafe {
                 if PdhCollectQueryData(self.query) != 0 {
-                    return (0.0, 0.0);
+                    return None;
                 }
                 let (mut bytes, mut count) = (0, 0);
                 if PdhGetFormattedCounterArrayW(self.counter, PDH_FMT_DOUBLE, &mut bytes, &mut count, None)
                     != PDH_MORE_DATA
                 {
-                    return (0.0, 0.0);
+                    return None;
                 }
                 let each = size_of::<PDH_FMT_COUNTERVALUE_ITEM_W>();
                 let mut items = vec![PDH_FMT_COUNTERVALUE_ITEM_W::default(); (bytes as usize).div_ceil(each)];
@@ -312,50 +310,38 @@ mod imp {
                     Some(items.as_mut_ptr()),
                 );
                 if read != 0 {
-                    return (0.0, 0.0);
+                    return None;
                 }
                 for item in items.iter().take(count as usize) {
                     let Ok(name) = item.szName.to_string() else { continue };
                     let Some((id, kind)) = engine(&name) else { continue };
-                    if !family.contains(&id) && item.FmtValue.CStatus == 0 {
-                        *kinds.entry(kind.to_owned()).or_default() += item.FmtValue.Anonymous.doubleValue / 100.0;
+                    if usable_counter(item.FmtValue.CStatus) {
+                        let used = item.FmtValue.Anonymous.doubleValue;
+                        if used.is_finite() && used >= 0.0 {
+                            measured = true;
+                            if !family.contains(&id) {
+                                *kinds.entry(kind.to_owned()).or_default() += used / 100.0;
+                            }
+                        }
                     }
                 }
             }
-            let video = kinds.iter().filter(|(kind, _)| kind.contains("Decode")).map(|(_, used)| used).sum();
-            (kinds.values().copied().fold(0.0, f64::max), video)
+            let video = kinds
+                .iter()
+                .filter(|(kind, _)| kind.contains("Decode"))
+                .map(|(_, used)| used)
+                .sum();
+            measured.then(|| (kinds.values().copied().fold(0.0, f64::max), video))
         }
+    }
+
+    pub(super) fn usable_counter(status: u32) -> bool {
+        matches!(status, PDH_CSTATUS_VALID_DATA | PDH_CSTATUS_NEW_DATA)
     }
 
     pub(super) fn engine(name: &str) -> Option<(u32, &str)> {
         let id = name.strip_prefix("pid_")?.split('_').next()?.parse().ok()?;
         Some((id, name.split_once("engtype_")?.1))
-    }
-}
-
-#[cfg(not(windows))]
-mod imp {
-    use std::time::Duration;
-
-    use super::{GIB, Loads};
-
-    pub fn unused_for() -> Duration {
-        Duration::MAX
-    }
-
-    pub struct Meter;
-
-    impl Meter {
-        pub fn new() -> Self {
-            Self
-        }
-
-        pub fn read(&mut self) -> Loads {
-            Loads {
-                free_memory: 64 * GIB,
-                ..Loads::default()
-            }
-        }
     }
 }
 
@@ -365,8 +351,7 @@ mod tests {
 
     const QUIET: Loads = Loads {
         others_processor: 0.05,
-        others_graphics: 0.02,
-        others_video: 0.0,
+        graphics: Some((0.02, 0.0)),
         free_memory: 12 * GIB,
         on_battery: false,
     };
@@ -378,7 +363,7 @@ mod tests {
         assert!(judge.loads(false, &QUIET));
 
         let rendering = Loads {
-            others_graphics: 0.8,
+            graphics: Some((0.8, 0.0)),
             ..QUIET
         };
         let mut judge = Judge::default();
@@ -404,7 +389,7 @@ mod tests {
     fn a_film_a_full_memory_or_the_battery_hold_it_back() {
         for loads in [
             Loads {
-                others_video: 0.05,
+                graphics: Some((0.02, 0.05)),
                 ..QUIET
             },
             Loads {
@@ -421,7 +406,22 @@ mod tests {
         assert!(QUIET.leave_room(false) && QUIET.leave_room(true));
     }
 
-    #[cfg(windows)]
+    #[test]
+    fn graphics_needs_a_valid_sample() {
+        assert!(imp::usable_counter(0));
+        assert!(imp::usable_counter(1));
+        assert!(!imp::usable_counter(0xC0000BBA));
+        let unknown = Loads {
+            graphics: None,
+            ..QUIET
+        };
+        let mut judge = Judge::default();
+        assert!(!judge.loads(false, &unknown));
+        assert!(!judge.loads(false, &unknown));
+        assert!(judge.loads(true, &unknown));
+        assert!(!judge.loads(true, &unknown));
+    }
+
     #[test]
     fn reads_the_real_computer() {
         assert_eq!(
@@ -432,7 +432,7 @@ mod tests {
         thread::sleep(Duration::from_millis(300));
         let loads = meter.read();
         assert!((0.0..=1.0).contains(&loads.others_processor), "{loads:?}");
-        assert!(loads.others_graphics >= 0.0 && loads.free_memory > 0, "{loads:?}");
+        assert!(loads.free_memory > 0, "{loads:?}");
         eprintln!("{loads:?}, unused for {:?}", imp::unused_for());
     }
 }
