@@ -39,6 +39,37 @@ function Assert-UserPath($expected) {
     }
 }
 
+# An update starts while Mesa is open or just ending. The installer has a window here, as
+# it does for people, so a failed one would wait forever on its message.
+function Update-RunningMesa([switch]$Ending) {
+    $exe = Join-Path $installDir 'mesa-app.exe'
+    $env:MESA_DATA_DIR = Join-Path $env:RUNNER_TEMP 'Mesa Light test data'
+    New-Item -ItemType Directory -Force $env:MESA_DATA_DIR | Out-Null
+    $mesa = Start-Process -FilePath $exe -ArgumentList '--background' -PassThru
+    Start-Sleep -Seconds 8
+    if ($mesa.HasExited) {
+        throw "Mesa ended by itself with exit code $($mesa.ExitCode)."
+    }
+    if ($Ending) {
+        $mesa.Kill()
+    }
+    $setup = Start-Process -FilePath $installer -ArgumentList "/P /NS /UPDATE /D=$installDir" -PassThru
+    if (-not $setup.WaitForExit(180000)) {
+        $setup.Kill()
+        throw 'The update did not finish while Mesa was open or ending.'
+    }
+    if ($setup.ExitCode -ne 0) {
+        throw "The update failed with exit code $($setup.ExitCode) while Mesa was open or ending."
+    }
+    if (-not $mesa.WaitForExit(10000)) {
+        throw 'The old Mesa is still running after the update.'
+    }
+    if (-not (Test-Path -LiteralPath $exe -PathType Leaf) -or (Get-ChildItem $installDir -Filter '*.mesa-old')) {
+        throw 'The update left no program, or left the old one behind.'
+    }
+    Write-Host "Updated while Mesa was $(if ($Ending) { 'ending' } else { 'open' })."
+}
+
 $environment = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey('Environment')
 $previous = $environment.GetValue('Path', $null, 'DoNotExpandEnvironmentNames')
 $previousKind = if ($null -ne $previous) { $environment.GetValueKind('Path') }
@@ -64,6 +95,11 @@ try {
     finally {
         $oldSeek.Dispose()
     }
+
+    Update-RunningMesa
+    Update-RunningMesa -Ending
+    Assert-Seek
+    Assert-UserPath $expected
 
     Invoke-Setup $uninstaller "/S /UPDATE _?=$installDir"
     Assert-UserPath $expected

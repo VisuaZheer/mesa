@@ -49,6 +49,7 @@ Windows is the tested platform. The fork has no macOS or Linux builds or tests.
 
 The fork checks for official Mesa releases daily. Each new one is merged, tested and built before the app offers it.
 If a merge conflicts, an issue is opened and the update waits until the conflict is fixed.
+If an update stops with "Failed to kill Mesa", close that window and start the update again. Installers from `0.1.3-light.3` on avoid this.
 
 ## Build from source
 
